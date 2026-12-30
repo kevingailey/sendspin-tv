@@ -1,3 +1,5 @@
+import java.util.Properties
+
 plugins {
     alias(libs.plugins.android.application)
     alias(libs.plugins.kotlin.android)
@@ -13,11 +15,12 @@ android {
         applicationId = "dev.sendspintv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.2.0"
+        versionCode = 4
+        versionName = "1.3.0"
     }
 
     val customKeystorePath = System.getenv("KEYSTORE_PATH")
+    val localSigningPropsFile = file("${System.getProperty("user.home")}/.android/sendspin-tv-signing.properties")
     val debugKeystoreFile = file("${System.getProperty("user.home")}/.android/debug.keystore")
 
     signingConfigs {
@@ -27,6 +30,17 @@ android {
                 storePassword = System.getenv("KEYSTORE_PASSWORD") ?: ""
                 keyAlias = System.getenv("KEY_ALIAS") ?: ""
                 keyPassword = System.getenv("KEY_PASSWORD") ?: ""
+            } else if (localSigningPropsFile.exists()) {
+                val props = Properties().apply {
+                    localSigningPropsFile.inputStream().use { load(it) }
+                }
+                val sf = props.getProperty("storeFile")
+                if (!sf.isNullOrBlank() && file(sf).exists()) {
+                    storeFile = file(sf)
+                    storePassword = props.getProperty("storePassword", "")
+                    keyAlias = props.getProperty("keyAlias", "")
+                    keyPassword = props.getProperty("keyPassword", "")
+                }
             } else if (debugKeystoreFile.exists()) {
                 storeFile = debugKeystoreFile
                 storePassword = "android"

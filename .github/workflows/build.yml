@@ -25,18 +25,29 @@ jobs:
       - name: Setup Gradle
         uses: gradle/actions/setup-gradle@v4
 
-      - name: Run Unit Tests & Build R8 Release APK
+      - name: Decode Release Keystore
+        if: ${{ secrets.SENDSPIN_KEYSTORE_BASE64 != '' }}
+        shell: bash
+        run: |
+          echo "${{ secrets.SENDSPIN_KEYSTORE_BASE64 }}" | base64 --decode > "${{ runner.temp }}/sendspin-tv-release.jks"
+          echo "KEYSTORE_PATH=${{ runner.temp }}/sendspin-tv-release.jks" >> "$GITHUB_ENV"
+
+      - name: Run Unit Tests & Build Signed R8 Release APK
+        env:
+          KEYSTORE_PASSWORD: ${{ secrets.SENDSPIN_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.SENDSPIN_KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.SENDSPIN_KEY_PASSWORD }}
         run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sendspin-tv-release-apk
-          path: app/build/outputs/apk/release/*.apk
+          path: app/build/outputs/apk/release/app-release.apk
 
       - name: Publish GitHub Release on Tag
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/*.apk
+          files: app/build/outputs/apk/release/app-release.apk
           generate_release_notes: true

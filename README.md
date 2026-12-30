@@ -15,7 +15,7 @@ Designed as a clean, always-ready "TV channel" display for Music Assistant (incl
   - Supports **Unpaired Access** (enabled by default for quick Music Assistant approval), **Dynamic Pairing Code** (`CPACE-X25519-SHA512` with both 6-digit and `SP:1` **QR code** emission + out-channel hold), and **Pairing PSK** (`SP:0...` token).
   - **Server-initiated by default:** Listens on port `8928` (`/sendspin`) and advertises `_sendspin._tcp.` via mDNS (`NsdManager`). Optional client-initiated mode (`ws://host:8927/sendspin` or `_sendspin-server._tcp.` discovery) available in setup.
   - **Lossless FLAC & PCM Playback:** Advertises 48 kHz / 16-bit stereo **FLAC** (decoded via Android's built-in AOSP `MediaCodec`) with **PCM** fallback, 2D Kalman clock synchronization, discrete frame insert/drop soft drift correction, empirical Wi-Fi jitter adaptation (`min_buffer_ms`), per-output-route `output_delay_ms` persistence (HDMI / Bluetooth / USB / Optical), smooth perceptual volume ramping, and a live diagnostics strip inside Setup.
-- **Zero Google Play Services:** Pure Kotlin, Jetpack Compose, BouncyCastle, Java-WebSocket, OkHttp, and ZXing QR — works out of the box on LineageOS TV and AOSP builds (`minSdk = 26`).
+- **Zero Google Play Services & OTA Self-Updates:** Pure Kotlin, Jetpack Compose, BouncyCastle, Java-WebSocket, OkHttp, and ZXing QR — works out of the box on LineageOS TV and AOSP builds (`minSdk = 26`), with one-click OTA updates directly from GitHub Releases inside Setup.
 
 ## Controls
 

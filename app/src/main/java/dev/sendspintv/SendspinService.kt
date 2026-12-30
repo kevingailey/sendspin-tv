@@ -23,6 +23,7 @@ import dev.sendspintv.audio.SyncAudioPlayer
 import dev.sendspintv.crypto.AndroidConfigStore
 import dev.sendspintv.protocol.SendspinClientManager
 import dev.sendspintv.protocol.SendspinUiState
+import dev.sendspintv.update.OtaUpdater
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -65,6 +66,7 @@ class SendspinService : Service() {
 
         powerManager = getSystemService(Context.POWER_SERVICE) as? PowerManager
         configStore = AndroidConfigStore(applicationContext)
+        OtaUpdater(applicationContext).cleanupCachedUpdates()
 
         routeMonitor = AudioRouteMonitor(applicationContext) { routeKey ->
             Log.i(TAG, "Audio output route changed to: $routeKey")

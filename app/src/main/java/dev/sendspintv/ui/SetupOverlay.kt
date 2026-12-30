@@ -6,12 +6,11 @@ import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -27,6 +26,7 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -34,13 +34,18 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import dev.sendspintv.BuildConfig
 import dev.sendspintv.crypto.ConnectionMode
 import dev.sendspintv.protocol.SendspinUiState
+import dev.sendspintv.update.OtaUiState
+import dev.sendspintv.update.OtaUpdater
+import kotlinx.coroutines.launch
 
 /**
  * Hidden on-demand D-Pad setup overlay (only opened via Menu / Settings / OK when idle).
@@ -69,6 +74,11 @@ fun SetupOverlay(
     var unpairedEnabled by remember(state.unpairedAccessEnabled) { mutableStateOf(state.unpairedAccessEnabled) }
     var blurredBackdrop by remember(state.blurredBackdropEnabled) { mutableStateOf(state.blurredBackdropEnabled) }
     var showRemaining by remember(state.showTimeRemaining) { mutableStateOf(state.showTimeRemaining) }
+
+    val context = LocalContext.current
+    val coroutineScope = rememberCoroutineScope()
+    val otaUpdater = remember(context) { OtaUpdater(context.applicationContext) }
+    var otaState by remember { mutableStateOf<OtaUiState>(OtaUiState.Idle) }
 
     val saveFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -261,6 +271,47 @@ fun SetupOverlay(
                 )
             }
 
+            // OTA Update via GitHub Releases
+            OtaUpdateSection(
+                otaState = otaState,
+                onCheck = {
+                    coroutineScope.launch {
+                        otaState = OtaUiState.Checking
+                        otaState = otaUpdater.checkForUpdate()
+                    }
+                },
+                onDownloadAndInstall = { release ->
+                    coroutineScope.launch {
+                        otaState = OtaUiState.Downloading(release, 0)
+                        val result = otaUpdater.downloadApk(release) { pct ->
+                            otaState = OtaUiState.Downloading(release, pct)
+                        }
+                        result.fold(
+                            onSuccess = { file ->
+                                if (otaUpdater.launchInstaller(file)) {
+                                    otaState = OtaUiState.Installing(release)
+                                } else {
+                                    otaState = OtaUiState.PermissionRequired(file, release)
+                                }
+                            },
+                            onFailure = { err ->
+                                otaState = OtaUiState.Error(err.message ?: "Download failed")
+                            },
+                        )
+                    }
+                },
+                onGrantPermission = {
+                    otaUpdater.openInstallPermissionSettings()
+                },
+                onRetryInstall = { apkFile, release ->
+                    if (otaUpdater.launchInstaller(apkFile)) {
+                        otaState = OtaUiState.Installing(release)
+                    } else {
+                        otaUpdater.openInstallPermissionSettings()
+                    }
+                },
+            )
+
             // Pairing controls & token
             Column(
                 modifier = Modifier
@@ -328,6 +379,116 @@ fun SetupOverlay(
                         Text("Save")
                     }
                 }
+            }
+        }
+    }
+}
+
+@Composable
+private fun OtaUpdateSection(
+    otaState: OtaUiState,
+    onCheck: () -> Unit,
+    onDownloadAndInstall: (dev.sendspintv.update.OtaReleaseInfo) -> Unit,
+    onGrantPermission: () -> Unit,
+    onRetryInstall: (java.io.File, dev.sendspintv.update.OtaReleaseInfo) -> Unit,
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(10.dp))
+            .background(Color(0xFF0B0D14))
+            .padding(14.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp),
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+            verticalAlignment = Alignment.CenterVertically,
+        ) {
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = "App Update  ·  v${BuildConfig.VERSION_NAME}",
+                    color = Color(0xFFF4F5F8),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Medium,
+                )
+                val subtitle = when (otaState) {
+                    is OtaUiState.Idle -> "Check GitHub Releases (${OtaUpdater.DEFAULT_REPO})"
+                    is OtaUiState.Checking -> "Checking GitHub Releases…"
+                    is OtaUiState.UpToDate -> "Up to date (v${otaState.currentVersion})"
+                    is OtaUiState.UpdateAvailable -> "v${otaState.release.versionName} available"
+                    is OtaUiState.Downloading -> "Downloading v${otaState.release.versionName}… ${otaState.progressPercent}%"
+                    is OtaUiState.PermissionRequired -> "Allow app installs from Sendspin TV, then click Install"
+                    is OtaUiState.Installing -> "Launching installer for v${otaState.release.versionName}…"
+                    is OtaUiState.Error -> otaState.message
+                }
+                Text(
+                    text = subtitle,
+                    color = when (otaState) {
+                        is OtaUiState.UpdateAvailable -> Color(0xFF8FB8FF)
+                        is OtaUiState.Error -> Color(0xFFFF9A9A)
+                        else -> Color(0xFF8B95A9)
+                    },
+                    fontSize = 12.sp,
+                )
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                when (otaState) {
+                    is OtaUiState.Idle, is OtaUiState.UpToDate, is OtaUiState.Error -> {
+                        OutlinedButton(onClick = onCheck) {
+                            Text(
+                                text = if (otaState is OtaUiState.Error) "Retry" else "Check for Update",
+                                color = Color(0xFFD6E0F5),
+                                fontSize = 13.sp,
+                            )
+                        }
+                    }
+                    is OtaUiState.UpdateAvailable -> {
+                        Button(
+                            onClick = { onDownloadAndInstall(otaState.release) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF2B4A8F),
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Install v${otaState.release.versionName}", fontSize = 13.sp)
+                        }
+                    }
+                    is OtaUiState.PermissionRequired -> {
+                        OutlinedButton(onClick = onGrantPermission) {
+                            Text("Allow Installs", color = Color(0xFFD6E0F5), fontSize = 13.sp)
+                        }
+                        Button(
+                            onClick = { onRetryInstall(otaState.apkFile, otaState.release) },
+                            colors = ButtonDefaults.buttonColors(
+                                containerColor = Color(0xFF2B4A8F),
+                                contentColor = Color.White,
+                            ),
+                        ) {
+                            Text("Install", fontSize = 13.sp)
+                        }
+                    }
+                    else -> Unit
+                }
+            }
+        }
+
+        if (otaState is OtaUiState.Downloading) {
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(4.dp)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color.White.copy(alpha = 0.14f)),
+            ) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxHeight()
+                        .fillMaxWidth((otaState.progressPercent / 100f).coerceIn(0f, 1f))
+                        .clip(RoundedCornerShape(2.dp))
+                        .background(Color(0xFF7EA6FF)),
+                )
             }
         }
     }
