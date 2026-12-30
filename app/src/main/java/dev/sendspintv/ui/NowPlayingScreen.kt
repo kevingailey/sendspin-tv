@@ -68,7 +68,10 @@ private val TextSubtle = Color(0xFF5A6375)
 @Composable
 fun SendspinTvScreen(
     state: SendspinUiState,
+    showAppLauncher: Boolean,
     showSetup: Boolean,
+    onLaunchApp: (LaunchableApp) -> Unit,
+    onOpenSetupFromLauncher: () -> Unit,
     onDismissSetup: () -> Unit,
     onSaveSettings: (
         clientName: String,
@@ -161,6 +164,14 @@ fun SendspinTvScreen(
                         .padding(bottom = 36.dp),
                 )
             }
+        }
+
+        if (showAppLauncher && !state.outChannelHeld) {
+            AppLauncherOverlay(
+                onLaunchApp = onLaunchApp,
+                onOpenSendspinSetup = onOpenSetupFromLauncher,
+                onOpenAndroidSettings = onOpenAndroidSettings,
+            )
         }
 
         if (showSetup) {
@@ -380,7 +391,7 @@ private fun IdleScreen(
         }
 
         Text(
-            text = "Press Menu or OK for setup",
+            text = "Press Back for apps & settings · OK for setup",
             color = TextSubtle,
             fontSize = 14.sp,
             modifier = Modifier.align(Alignment.BottomCenter),

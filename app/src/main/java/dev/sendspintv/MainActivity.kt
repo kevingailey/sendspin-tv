@@ -34,6 +34,7 @@ class MainActivity : ComponentActivity() {
     private var audioManager: AudioManager? = null
     private var audioFocusRequest: AudioFocusRequest? = null
 
+    private var showAppLauncher by mutableStateOf(false)
     private var showSetup by mutableStateOf(false)
     private var centerKeyDownTimeMs = 0L
 
@@ -55,14 +56,10 @@ class MainActivity : ComponentActivity() {
         setupAudioFocus()
         clientManager.start()
 
-        // As a Home launcher, Back at root should dismiss overlays/pairing rather than closing the app
+        // Back dismisses active overlays/pairing, or toggles the minimal App Launcher + Settings overlay
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
             override fun handleOnBackPressed() {
-                if (showSetup) {
-                    showSetup = false
-                } else if (clientManager.uiState.value.pairingOverlay != PairingOverlayState.Hidden) {
-                    clientManager.cancelPairing()
-                }
+                handleBackAction()
             }
         })
 
@@ -70,7 +67,19 @@ class MainActivity : ComponentActivity() {
             val uiState by clientManager.uiState.collectAsStateWithLifecycle()
             SendspinTvScreen(
                 state = uiState,
+                showAppLauncher = showAppLauncher,
                 showSetup = showSetup,
+                onLaunchApp = { app ->
+                    showAppLauncher = false
+                    try {
+                        startActivity(app.launchIntent)
+                    } catch (_: Exception) {
+                    }
+                },
+                onOpenSetupFromLauncher = {
+                    showAppLauncher = false
+                    showSetup = true
+                },
                 onDismissSetup = { showSetup = false },
                 onSaveSettings = { name, mode, port, url, unpaired ->
                     clientManager.applySettings(
@@ -84,6 +93,7 @@ class MainActivity : ComponentActivity() {
                 onOpenPairingWindow = { clientManager.openPairingWindow() },
                 onClearPairings = { clientManager.clearAllPairings() },
                 onOpenAndroidSettings = {
+                    showAppLauncher = false
                     showSetup = false
                     try {
                         startActivity(Intent(Settings.ACTION_SETTINGS))
@@ -123,23 +133,22 @@ class MainActivity : ComponentActivity() {
             keyCode == KeyEvent.KEYCODE_INFO
         ) {
             if (!state.outChannelHeld) {
+                showAppLauncher = false
                 showSetup = !showSetup
                 return true
             }
         }
 
         if (keyCode == KeyEvent.KEYCODE_BACK || keyCode == KeyEvent.KEYCODE_ESCAPE) {
-            if (showSetup) {
-                showSetup = false
-                return true
+            if (event.repeatCount == 0) {
+                handleBackAction()
             }
-            if (state.pairingOverlay != PairingOverlayState.Hidden) {
-                clientManager.cancelPairing()
-                return true
-            }
+            return true
         }
 
-        if (!showSetup && (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)) {
+        if (!showSetup && !showAppLauncher &&
+            (keyCode == KeyEvent.KEYCODE_DPAD_CENTER || keyCode == KeyEvent.KEYCODE_ENTER)
+        ) {
             if (state.pairingOverlay is PairingOverlayState.WaitingForGesture) {
                 // Explicit operator gesture opens the pairing window per Sendspin spec
                 clientManager.openPairingWindow()
@@ -161,6 +170,16 @@ class MainActivity : ComponentActivity() {
         }
 
         return super.onKeyDown(keyCode, event)
+    }
+
+    private fun handleBackAction() {
+        val state = clientManager.uiState.value
+        when {
+            showSetup -> showSetup = false
+            state.pairingOverlay != PairingOverlayState.Hidden -> clientManager.cancelPairing()
+            showAppLauncher -> showAppLauncher = false
+            !state.outChannelHeld -> showAppLauncher = true
+        }
     }
 
     private fun configureImmersiveFullscreen() {

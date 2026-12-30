@@ -18,8 +18,9 @@ Designed as a clean, always-ready "TV channel" display for Music Assistant (incl
 
 ## Controls
 
-- **Idle screen:** Press **OK** or **Menu** to open the hidden setup overlay.
-- **During playback:** Press **Menu** / **Settings** or **long-press OK** to open setup (includes a **TV Settings** shortcut to access Android System Settings when used as Home launcher).
+- **Back:** Opens a clean overlay with an **App Launcher**, **Sendspin Setup**, and **TV Settings** shortcut (press **Back** again to return to Now Playing).
+- **Idle screen:** Press **OK** or **Menu** to open Sendspin Setup.
+- **During playback:** Press **Menu** / **Settings** or **long-press OK** to open Sendspin Setup.
 - **Dynamic pairing:** When Music Assistant starts pairing, press **OK** on your remote to display the 6-digit code; press **Back** to cancel.
 
 ## Build & Install
