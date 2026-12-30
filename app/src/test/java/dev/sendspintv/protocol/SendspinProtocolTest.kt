@@ -1,5 +1,6 @@
 package dev.sendspintv.protocol
 
+import dev.sendspintv.audio.FlacHeaderValidator
 import dev.sendspintv.crypto.ConfigStore
 import dev.sendspintv.crypto.ConnectionMode
 import dev.sendspintv.crypto.CryptoPrimitives
@@ -24,10 +25,12 @@ import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertThrows
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Base64
 import kotlin.math.abs
 
 class SendspinProtocolTest {
@@ -326,6 +329,87 @@ class SendspinProtocolTest {
         scope.cancel()
     }
 
+    @Test
+    fun flacHeaderValidatorAcceptsValidStreamInfoAndRejectsInvalid() {
+        // Build valid 42-byte FLAC header: 48000 Hz, 2 channels, 16-bit, last-block flag = 0
+        val header = ByteArray(42)
+        header[0] = 'f'.code.toByte()
+        header[1] = 'L'.code.toByte()
+        header[2] = 'a'.code.toByte()
+        header[3] = 'C'.code.toByte()
+        header[4] = 0x00 // STREAMINFO, last-metadata-block = 0 (spec: must ignore this bit)
+        header[5] = 0x00
+        header[6] = 0x00
+        header[7] = 34 // STREAMINFO length = 34
+        // sampleRate = 48000 (0x0BB80), channels-1 = 1 (0b001), bitDepth-1 = 15 (0b01111)
+        val sr = 48000
+        val chMinus1 = 1
+        val bpsMinus1 = 15
+        header[18] = ((sr ushr 12) and 0xFF).toByte()
+        header[19] = ((sr ushr 4) and 0xFF).toByte()
+        header[20] = (((sr and 0x0F) shl 4) or ((chMinus1 and 0x07) shl 1) or ((bpsMinus1 ushr 4) and 0x01)).toByte()
+        header[21] = ((bpsMinus1 and 0x0F) shl 4).toByte()
+
+        val b64 = Base64.getEncoder().encodeToString(header)
+        val decoded = FlacHeaderValidator.decodeAndValidate(b64, 48000, 2, 16)
+        assertEquals(42, decoded.size)
+
+        // MediaCodec CSD sets last-metadata-block bit (0x80)
+        val csd = FlacHeaderValidator.toMediaCodecCsd(decoded)
+        assertEquals(0x80, csd[4].toInt() and 0x80)
+
+        // Mismatched sample rate MUST throw ProtocolViolationException
+        assertThrows(ProtocolViolationException::class.java) {
+            FlacHeaderValidator.decodeAndValidate(b64, 44100, 2, 16)
+        }
+        // Wrong length MUST throw
+        assertThrows(ProtocolViolationException::class.java) {
+            FlacHeaderValidator.decodeAndValidate(Base64.getEncoder().encodeToString(ByteArray(10)), 48000, 2, 16)
+        }
+    }
+
+    @Test
+    fun jitterEstimatorIgnoresSentinelsAndAdaptsOnSustainedJitter() {
+        val filter = SendspinTimeFilter()
+        filter.update(measurement = 0L, maxError = 500L, timeAdded = 1_000_000L)
+
+        val estimator = JitterEstimator(initialMinBufferMs = 200)
+        // Saturated send_ahead sentinels (0 and 4294967295) must be ignored
+        assertNull(
+            estimator.recordChunk(
+                AudioChunk(timestampUs = 2_000_000L, sendAheadUs = 0L, arrivalClientUs = 2_500_000L, data = ByteArray(0)),
+                filter,
+                nowWallMs = 1_000L,
+            )
+        )
+        assertNull(
+            estimator.recordChunk(
+                AudioChunk(timestampUs = 2_000_000L, sendAheadUs = JitterEstimator.SATURATED_SEND_AHEAD_US, arrivalClientUs = 2_500_000L, data = ByteArray(0)),
+                filter,
+                nowWallMs = 2_000L,
+            )
+        )
+
+        // Feed sustained high-jitter chunks over 10 seconds -> should adapt upward above 200ms
+        var adapted: Int? = null
+        var wallMs = 10_000L
+        for (i in 0 until 60) {
+            val jitterUs = if (i % 5 == 0) 240_000L else 10_000L
+            val ts = 5_000_000L + i * 100_000L
+            val sendAhead = 500_000L
+            val arrival = (ts - sendAhead) + jitterUs
+            val res = estimator.recordChunk(
+                AudioChunk(ts, sendAhead, arrival, ByteArray(0)),
+                filter,
+                nowWallMs = wallMs,
+            )
+            if (res != null) adapted = res
+            wallMs += 300L
+        }
+        assertNotNull("Expected jitter estimator to report adapted min_buffer_ms", adapted)
+        assertTrue("Expected adapted buffer > 250ms, got $adapted", adapted!! > 250)
+    }
+
     private class FakeConfigStore : ConfigStore {
         private val pair = CryptoPrimitives.generateX25519KeyPair()
         override val clientPrivateKey: ByteArray = pair.first
@@ -343,6 +427,13 @@ class SendspinProtocolTest {
         override var muted: Boolean = false
         override var outputDelayMs: Int = 0
         override var lastPlaybackServerId: String? = null
+
+        private val routeDelays = mutableMapOf<String, Int>()
+        override fun getOutputDelayMs(routeKey: String): Int = routeDelays[routeKey] ?: outputDelayMs
+        override fun setOutputDelayMs(routeKey: String, delayMs: Int) {
+            routeDelays[routeKey] = delayMs
+            outputDelayMs = delayMs
+        }
 
         private val records = mutableListOf<PairingRecord>()
         override fun getPairingRecords(): List<PairingRecord> = records.toList()

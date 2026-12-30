@@ -1,6 +1,7 @@
 package dev.sendspintv.audio
 
 import android.media.AudioAttributes
+import android.media.AudioDeviceInfo
 import android.media.AudioFormat
 import android.media.AudioTimestamp
 import android.media.AudioTrack
@@ -20,12 +21,13 @@ import kotlin.math.pow
 import kotlin.math.roundToInt
 
 /**
- * Synchronized 48 kHz / 16-bit stereo PCM AudioTrack player implementing Sendspin's
+ * Synchronized 48 kHz / 16-bit stereo PCM & FLAC AudioTrack player implementing Sendspin's
  * timestamp scheduling, DAC clock tracking, smooth perceptual volume ramp, and
  * discrete frame insert/drop soft drift correction (spec: roles/player/v1.md).
  */
 class SyncAudioPlayer(
     private val clockUs: () -> Long = { System.nanoTime() / 1_000L },
+    private val onRoutedDeviceChanged: ((AudioDeviceInfo?) -> Unit)? = null,
 ) : AudioOutputSink {
 
     private val queueLock = ReentrantLock()
@@ -65,11 +67,14 @@ class SyncAudioPlayer(
 
     // Guarded by playbackThread + queueLock reset
     private var audioTrack: AudioTrack? = null
+    private var flacDecoder: FlacChunkDecoder? = null
+    private var flacHeaderSignature: ByteArray? = null
     private var framesWritten = 0L
     private var streamStartedOnHardware = false
     private var lastSubmittedEndServerUs = Long.MIN_VALUE
     private var dropIncomingBeforeServerUs = Long.MIN_VALUE
     private var currentGain = 1.0f
+    private var lastReportedRoutedDeviceId = -1
 
     // Reusable buffers on playback thread
     private val audioTimestamp = AudioTimestamp()
@@ -229,10 +234,17 @@ class SyncAudioPlayer(
 
     private fun processChunk(chunk: AudioChunk, expectedGen: Long) {
         val filter = activeTimeFilter ?: return
-        val bytesPerFrame = channels * 2 // 16-bit PCM
-        if (chunk.data.size < bytesPerFrame || chunk.data.size % bytesPerFrame != 0) return
+        val chunkFormat = chunk.format
+        val pcmBytes = if (chunkFormat != null && chunkFormat.codec == "flac") {
+            decodeFlacChunk(chunk, chunkFormat) ?: return
+        } else {
+            chunk.data
+        }
 
-        val totalFrames = chunk.data.size / bytesPerFrame
+        val bytesPerFrame = channels * 2 // 16-bit PCM
+        if (pcmBytes.size < bytesPerFrame || pcmBytes.size % bytesPerFrame != 0) return
+
+        val totalFrames = pcmBytes.size / bytesPerFrame
         val chunkDurationUs = totalFrames * 1_000_000L / sampleRate
 
         // Handle partial stream/clear overlap with already-submitted hardware audio
@@ -274,7 +286,7 @@ class SyncAudioPlayer(
         val nowUs = clockUs()
 
         val pcmShorts = decodeLittleEndianShorts(
-            data = chunk.data,
+            data = pcmBytes,
             byteOffset = trimStartFrames * bytesPerFrame,
             byteLength = (totalFrames - trimStartFrames) * bytesPerFrame,
         )
@@ -300,6 +312,7 @@ class SyncAudioPlayer(
                 if (silenceFrames > 0) {
                     val silence = ShortArray(silenceFrames * channels)
                     track.play()
+                    reportRoutedDeviceIfChanged(track)
                     writeFrames(track, silence)
                     streamStartedOnHardware = true
                     writeAdjustedFrames(track, pcmShorts, correctionFrames = 0)
@@ -356,9 +369,23 @@ class SyncAudioPlayer(
 
     private fun startTrackAndWrite(track: AudioTrack, samples: ShortArray, startServerTsUs: Long) {
         track.play()
+        reportRoutedDeviceIfChanged(track)
         streamStartedOnHardware = true
         writeAdjustedFrames(track, samples, correctionFrames = 0)
         lastSubmittedEndServerUs = startServerTsUs + (samples.size / channels) * 1_000_000L / sampleRate
+    }
+
+    private fun reportRoutedDeviceIfChanged(track: AudioTrack) {
+        val cb = onRoutedDeviceChanged ?: return
+        val routed = try {
+            track.routedDevice
+        } catch (_: Exception) {
+            null
+        } ?: return
+        if (routed.id != lastReportedRoutedDeviceId) {
+            lastReportedRoutedDeviceId = routed.id
+            cb(routed)
+        }
     }
 
     private fun estimateNextWritePlayTimeUs(track: AudioTrack, nowUs: Long): Long {
@@ -464,6 +491,34 @@ class SyncAudioPlayer(
         }
     }
 
+    private fun decodeFlacChunk(chunk: AudioChunk, format: AudioStreamConfig): ByteArray? {
+        val header = format.codecHeader ?: return null
+        val existing = flacDecoder
+        val existingSig = flacHeaderSignature
+        val decoder = if (existing != null && existingSig != null && existingSig.contentEquals(header)) {
+            existing
+        } else {
+            existing?.release()
+            try {
+                FlacChunkDecoder(format.sampleRate, format.channels, header).also {
+                    flacDecoder = it
+                    flacHeaderSignature = header.copyOf()
+                }
+            } catch (e: Exception) {
+                Log.e(TAG, "Failed to init FLAC decoder", e)
+                flacDecoder = null
+                flacHeaderSignature = null
+                return null
+            }
+        }
+        return try {
+            decoder.decodeChunk(chunk.data, chunk.timestampUs)
+        } catch (e: Exception) {
+            Log.w(TAG, "FLAC chunk decode error: ${e.message}")
+            null
+        }
+    }
+
     private fun ensureAudioTrack(): AudioTrack? {
         audioTrack?.let { if (it.state == AudioTrack.STATE_INITIALIZED) return it }
         resetHardwareTrack(keepAllocated = false)
@@ -509,6 +564,14 @@ class SyncAudioPlayer(
         lastValidTsNano = 0L
         lastValidTsFrame = 0L
         lastSubmittedEndServerUs = Long.MIN_VALUE
+        lastReportedRoutedDeviceId = -1
+        if (keepAllocated) {
+            flacDecoder?.flush()
+        } else {
+            flacDecoder?.release()
+            flacDecoder = null
+            flacHeaderSignature = null
+        }
         if (track != null) {
             try {
                 if (track.playState == AudioTrack.PLAYSTATE_PLAYING) {

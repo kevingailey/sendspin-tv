@@ -2,6 +2,8 @@ package dev.sendspintv.protocol
 
 import android.os.Build
 import dev.sendspintv.BuildConfig
+import dev.sendspintv.audio.AudioRouteMonitor
+import dev.sendspintv.audio.FlacHeaderValidator
 import dev.sendspintv.crypto.CPaceX25519
 import dev.sendspintv.crypto.ConfigStore
 import dev.sendspintv.crypto.CryptoPrimitives
@@ -69,13 +71,15 @@ interface SessionCallbacks {
     fun onArtworkUpdated(session: SendspinSession, bytes: ByteArray?)
     fun onPairingOverlayChanged(session: SendspinSession, overlay: PairingOverlayState, outChannelHeld: Boolean)
     fun onClientNameChanged(newName: String)
+    fun onPlaybackStarted(session: SendspinSession) {}
     fun onSessionClosed(session: SendspinSession, reason: String)
 }
 
 /**
  * Full Sendspin v1 protocol session for a single WebSocket connection.
- * Supports `player@v1`, `metadata@v1`, `artwork@v1`, Noise KKpsk2 + re-handshake,
- * pairing_psk + dynamic_pairing_code (CPace-X25519-SHA512), and 2D Kalman time sync.
+ * Supports `player@v1` (FLAC + PCM), `metadata@v1`, `artwork@v1`, Noise KKpsk2 + re-handshake,
+ * pairing_psk + dynamic_pairing_code (CPace-X25519-SHA512), empirical jitter adaptation,
+ * per-route output delay, and 2D Kalman time sync.
  */
 class SendspinSession(
     private val link: RawWebSocketLink,
@@ -83,6 +87,8 @@ class SendspinSession(
     private val audioSink: AudioOutputSink,
     private val callbacks: SessionCallbacks,
     private val scope: CoroutineScope,
+    private val flacSupported: Boolean = true,
+    private val routeKeyProvider: () -> String = { AudioRouteMonitor.DEFAULT_ROUTE_KEY },
     private val clockUs: () -> Long = { System.nanoTime() / 1_000L },
 ) {
     private val json = Json { ignoreUnknownKeys = true }
@@ -90,6 +96,7 @@ class SendspinSession(
     private val lock = Any()
 
     val timeFilter = SendspinTimeFilter()
+    val jitterEstimator = JitterEstimator()
     private val reassembler = FragmentReassembler()
 
     private enum class Phase {
@@ -343,6 +350,16 @@ class SendspinSession(
             }
             if (initialStateSent && phase == Phase.ACTIVE) {
                 sendClientState(includeClient = false, includePlayer = false, includeArtwork = false)
+            }
+        }
+    }
+
+    fun onAudioRouteChanged(routeKey: String) {
+        synchronized(lock) {
+            val newDelayMs = config.getOutputDelayMs(routeKey)
+            audioSink.onOutputDelayChanged(newDelayMs)
+            if (initialStateSent && phase == Phase.ACTIVE && ROLE_PLAYER in activeRoles) {
+                sendClientState(includeClient = false, includePlayer = true, includeArtwork = false)
             }
         }
     }
@@ -685,6 +702,14 @@ class SendspinSession(
             })
             put("player@v1_support", buildJsonObject {
                 put("supported_formats", buildJsonArray {
+                    if (flacSupported) {
+                        add(buildJsonObject {
+                            put("codec", "flac")
+                            put("channels", 2)
+                            put("sample_rate", 48000)
+                            put("bit_depth", 16)
+                        })
+                    }
                     add(buildJsonObject {
                         put("codec", "pcm")
                         put("channels", 2)
@@ -1237,12 +1262,13 @@ class SendspinSession(
                 })
             }
             if (includePlayer && ROLE_PLAYER in activeRoles) {
+                val activeDelayMs = config.getOutputDelayMs(routeKeyProvider())
                 put("player", buildJsonObject {
                     put("volume", config.volume)
                     put("muted", config.muted)
-                    put("output_delay_ms", config.outputDelayMs)
+                    put("output_delay_ms", activeDelayMs)
                     put("required_lead_time_ms", REQUIRED_LEAD_TIME_MS)
-                    put("min_buffer_ms", MIN_BUFFER_MS)
+                    put("min_buffer_ms", jitterEstimator.currentMinBufferMs)
                     put("supported_commands", buildJsonArray {
                         add(JsonPrimitive("volume"))
                         add(JsonPrimitive("mute"))
@@ -1278,9 +1304,13 @@ class SendspinSession(
         if (playbackState != "playing" && playbackState != "stopped") {
             throw ProtocolViolationException("Invalid playback_state: $playbackState")
         }
+        val wasPlaying = isPlaying
         isPlaying = (playbackState == "playing")
         groupName = name.take(64)
         callbacks.onSessionStateUpdated(this)
+        if (!wasPlaying && isPlaying) {
+            callbacks.onPlaybackStarted(this)
+        }
     }
 
     private fun handleServerState(payload: JsonObject) {
@@ -1379,8 +1409,8 @@ class SendspinSession(
                     if (canOfferPairedOnlyCommandsLocked()) {
                         val d = playerCmd["output_delay_ms"]?.jsonPrimitive?.intOrNull
                         if (d != null && d in 0..5000) {
-                            config.outputDelayMs = d
-                            audioSink.onOutputDelayChanged(config.outputDelayMs)
+                            config.setOutputDelayMs(routeKeyProvider(), d)
+                            audioSink.onOutputDelayChanged(d)
                             changed = true
                         }
                     }
@@ -1399,14 +1429,39 @@ class SendspinSession(
             val sampleRate = playerObj["sample_rate"]?.jsonPrimitive?.intOrNull ?: throw ProtocolViolationException("Missing sample_rate")
             val channels = playerObj["channels"]?.jsonPrimitive?.intOrNull ?: throw ProtocolViolationException("Missing channels")
             val bitDepth = playerObj["bit_depth"]?.jsonPrimitive?.intOrNull ?: throw ProtocolViolationException("Missing bit_depth")
-            if (codec != "pcm" || sampleRate != 48000 || channels != 2 || bitDepth != 16) {
-                throw ProtocolViolationException("Server selected unsupported format: $codec $sampleRate/$channels/$bitDepth")
+            val codecHeaderB64 = playerObj["codec_header"]?.jsonPrimitive?.content
+
+            val validatedHeader: ByteArray? = when {
+                codec == "pcm" && sampleRate == 48000 && channels == 2 && bitDepth == 16 -> {
+                    if (codecHeaderB64 != null) {
+                        throw ProtocolViolationException("PCM stream/start must not include codec_header")
+                    }
+                    null
+                }
+                codec == "flac" && flacSupported && sampleRate == 48000 && channels == 2 && bitDepth == 16 -> {
+                    FlacHeaderValidator.decodeAndValidate(
+                        codecHeaderBase64 = codecHeaderB64,
+                        expectedSampleRate = sampleRate,
+                        expectedChannels = channels,
+                        expectedBitDepth = bitDepth,
+                    )
+                }
+                else -> throw ProtocolViolationException(
+                    "Server selected unsupported format: $codec $sampleRate/$channels/$bitDepth"
+                )
             }
-            val cfg = AudioStreamConfig(codec, sampleRate, channels, bitDepth)
+
+            val wasStreamActive = playerStreamActive
+            val cfg = AudioStreamConfig(codec, sampleRate, channels, bitDepth, validatedHeader)
             currentPlayerFormat = cfg
             playerStreamActive = true
-            audioSink.onStreamStart(cfg, timeFilter, config.outputDelayMs)
+            val activeDelayMs = config.getOutputDelayMs(routeKeyProvider())
+            audioSink.onStreamStart(cfg, timeFilter, activeDelayMs)
             audioSink.onVolumeChanged(config.volume, config.muted)
+            if (!wasStreamActive) {
+                jitterEstimator.reset()
+                callbacks.onPlaybackStarted(this)
+            }
         }
 
         val artworkObj = payload["artwork"] as? JsonObject
@@ -1447,9 +1502,15 @@ class SendspinSession(
     }
 
     private fun handleBinaryAudioChunk(payloadWithoutType: ByteArray, arrivalClientUs: Long) {
-        val chunk = BinaryPayloadParser.parseAudioChunk(payloadWithoutType, arrivalClientUs)
+        val rawChunk = BinaryPayloadParser.parseAudioChunk(payloadWithoutType, arrivalClientUs)
         if (!playerStreamActive || ROLE_PLAYER !in activeRoles || "playback" !in currentActivities) return
         if (!clientAvailable) return
+
+        val chunk = rawChunk.copy(format = currentPlayerFormat)
+        val adaptedMinBufferMs = jitterEstimator.recordChunk(chunk, timeFilter)
+        if (adaptedMinBufferMs != null && initialStateSent && phase == Phase.ACTIVE) {
+            sendClientState(includeClient = false, includePlayer = true, includeArtwork = false)
+        }
         audioSink.onAudioChunk(chunk)
     }
 

@@ -1,11 +1,12 @@
 package dev.sendspintv
 
+import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
-import android.media.AudioAttributes
-import android.media.AudioFocusRequest
-import android.media.AudioManager
+import android.content.ServiceConnection
+import android.os.Build
 import android.os.Bundle
+import android.os.IBinder
 import android.provider.Settings
 import android.view.KeyEvent
 import android.view.WindowManager
@@ -13,48 +14,61 @@ import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableLongStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import androidx.core.view.WindowInsetsControllerCompat
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
-import dev.sendspintv.audio.SyncAudioPlayer
-import dev.sendspintv.crypto.AndroidConfigStore
 import dev.sendspintv.protocol.PairingOverlayState
-import dev.sendspintv.protocol.SendspinClientManager
+import dev.sendspintv.protocol.SendspinUiState
 import dev.sendspintv.ui.SendspinTvScreen
+import kotlinx.coroutines.flow.MutableStateFlow
 
 class MainActivity : ComponentActivity() {
 
-    private lateinit var configStore: AndroidConfigStore
-    private lateinit var audioPlayer: SyncAudioPlayer
-    private lateinit var clientManager: SendspinClientManager
-
-    private var audioManager: AudioManager? = null
-    private var audioFocusRequest: AudioFocusRequest? = null
+    private var boundService by mutableStateOf<SendspinService?>(null)
+    private var isServiceBound = false
+    private val fallbackState = MutableStateFlow(SendspinUiState())
 
     private var showAppLauncher by mutableStateOf(false)
     private var showSetup by mutableStateOf(false)
+    private var lastInteractionAtMs by mutableLongStateOf(System.currentTimeMillis())
     private var centerKeyDownTimeMs = 0L
+
+    private val serviceConnection = object : ServiceConnection {
+        override fun onServiceConnected(name: ComponentName, binder: IBinder) {
+            val service = (binder as? SendspinService.LocalBinder)?.getService() ?: return
+            boundService = service
+            service.onActivityForegrounded()
+        }
+
+        override fun onServiceDisconnected(name: ComponentName) {
+            boundService = null
+        }
+    }
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
 
-        // Keep TV display awake while Sendspin TV channel is open
+        // Keep TV display awake and allow automatic screen wake when playback starts
         window.addFlags(WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1) {
+            setShowWhenLocked(true)
+            setTurnScreenOn(true)
+        }
         configureImmersiveFullscreen()
 
-        configStore = AndroidConfigStore(applicationContext)
-        audioPlayer = SyncAudioPlayer()
-        clientManager = SendspinClientManager(
-            context = applicationContext,
-            config = configStore,
-            audioSink = audioPlayer,
-        )
-
-        setupAudioFocus()
-        clientManager.start()
+        // Ensure persistent SendspinService is started and bind to observe live state
+        val serviceIntent = Intent(this, SendspinService::class.java)
+        try {
+            ContextCompat.startForegroundService(this, serviceIntent)
+        } catch (_: Exception) {
+            startService(serviceIntent)
+        }
+        isServiceBound = bindService(serviceIntent, serviceConnection, Context.BIND_AUTO_CREATE)
 
         // Back dismisses active overlays/pairing, or toggles the minimal App Launcher + Settings overlay
         onBackPressedDispatcher.addCallback(this, object : OnBackPressedCallback(true) {
@@ -64,11 +78,15 @@ class MainActivity : ComponentActivity() {
         })
 
         setContent {
-            val uiState by clientManager.uiState.collectAsStateWithLifecycle()
+            val service = boundService
+            val stateFlow = service?.uiState ?: fallbackState
+            val uiState by stateFlow.collectAsStateWithLifecycle()
+
             SendspinTvScreen(
                 state = uiState,
                 showAppLauncher = showAppLauncher,
                 showSetup = showSetup,
+                lastInteractionAtMs = lastInteractionAtMs,
                 onLaunchApp = { app ->
                     showAppLauncher = false
                     try {
@@ -82,7 +100,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onDismissSetup = { showSetup = false },
                 onSaveSettings = { name, mode, port, url, unpaired ->
-                    clientManager.applySettings(
+                    boundService?.clientManager?.applySettings(
                         clientName = name,
                         connectionMode = mode,
                         listenPort = port,
@@ -90,8 +108,8 @@ class MainActivity : ComponentActivity() {
                         unpairedAccessEnabled = unpaired,
                     )
                 },
-                onOpenPairingWindow = { clientManager.openPairingWindow() },
-                onClearPairings = { clientManager.clearAllPairings() },
+                onOpenPairingWindow = { boundService?.clientManager?.openPairingWindow() },
+                onClearPairings = { boundService?.clientManager?.clearAllPairings() },
                 onOpenAndroidSettings = {
                     showAppLauncher = false
                     showSetup = false
@@ -104,11 +122,24 @@ class MainActivity : ComponentActivity() {
         }
     }
 
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        // When SendspinService brings MainActivity back for playback, return cleanly to Now Playing
+        showAppLauncher = false
+        showSetup = false
+        lastInteractionAtMs = System.currentTimeMillis()
+    }
+
     override fun onResume() {
         super.onResume()
         configureImmersiveFullscreen()
-        requestAudioFocus()
-        clientManager.setAvailable(true)
+        lastInteractionAtMs = System.currentTimeMillis()
+        boundService?.onActivityForegrounded()
+    }
+
+    override fun onPause() {
+        boundService?.onActivityBackgrounded()
+        super.onPause()
     }
 
     override fun onWindowFocusChanged(hasFocus: Boolean) {
@@ -119,14 +150,20 @@ class MainActivity : ComponentActivity() {
     }
 
     override fun onDestroy() {
-        abandonAudioFocus()
-        clientManager.destroy()
-        audioPlayer.release()
+        if (isServiceBound) {
+            try {
+                unbindService(serviceConnection)
+            } catch (_: Exception) {
+            }
+            isServiceBound = false
+        }
+        boundService = null
         super.onDestroy()
     }
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
-        val state = clientManager.uiState.value
+        lastInteractionAtMs = System.currentTimeMillis()
+        val state = boundService?.uiState?.value ?: return super.onKeyDown(keyCode, event)
 
         if (keyCode == KeyEvent.KEYCODE_MENU ||
             keyCode == KeyEvent.KEYCODE_SETTINGS ||
@@ -151,7 +188,7 @@ class MainActivity : ComponentActivity() {
         ) {
             if (state.pairingOverlay is PairingOverlayState.WaitingForGesture) {
                 // Explicit operator gesture opens the pairing window per Sendspin spec
-                clientManager.openPairingWindow()
+                boundService?.clientManager?.openPairingWindow()
                 return true
             }
             if (event.repeatCount == 0) {
@@ -173,10 +210,10 @@ class MainActivity : ComponentActivity() {
     }
 
     private fun handleBackAction() {
-        val state = clientManager.uiState.value
+        val state = boundService?.uiState?.value ?: return
         when {
             showSetup -> showSetup = false
-            state.pairingOverlay != PairingOverlayState.Hidden -> clientManager.cancelPairing()
+            state.pairingOverlay != PairingOverlayState.Hidden -> boundService?.clientManager?.cancelPairing()
             showAppLauncher -> showAppLauncher = false
             !state.outChannelHeld -> showAppLauncher = true
         }
@@ -188,39 +225,5 @@ class MainActivity : ComponentActivity() {
         controller.hide(WindowInsetsCompat.Type.systemBars())
         controller.systemBarsBehavior =
             WindowInsetsControllerCompat.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE
-    }
-
-    private fun setupAudioFocus() {
-        audioManager = getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-        audioFocusRequest = AudioFocusRequest.Builder(AudioManager.AUDIOFOCUS_GAIN)
-            .setAudioAttributes(
-                AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_MEDIA)
-                    .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
-                    .build()
-            )
-            .setOnAudioFocusChangeListener { focusChange ->
-                when (focusChange) {
-                    AudioManager.AUDIOFOCUS_LOSS -> clientManager.setAvailable(false)
-                    AudioManager.AUDIOFOCUS_GAIN -> clientManager.setAvailable(true)
-                }
-            }
-            .build()
-    }
-
-    private fun requestAudioFocus() {
-        val req = audioFocusRequest ?: return
-        try {
-            audioManager?.requestAudioFocus(req)
-        } catch (_: Exception) {
-        }
-    }
-
-    private fun abandonAudioFocus() {
-        val req = audioFocusRequest ?: return
-        try {
-            audioManager?.abandonAudioFocusRequest(req)
-        } catch (_: Exception) {
-        }
     }
 }

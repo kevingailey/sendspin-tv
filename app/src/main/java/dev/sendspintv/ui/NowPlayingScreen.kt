@@ -4,6 +4,7 @@ import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.Image
@@ -30,10 +31,12 @@ import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableLongStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -64,12 +67,14 @@ private val TextPrimary = Color(0xFFF4F5F8)
 private val TextSecondary = Color(0xFFA0A8B8)
 private val TextTime = Color(0xFFC6CEDE)
 private val TextSubtle = Color(0xFF5A6375)
+private const val IDLE_DIM_TIMEOUT_MS = 120_000L
 
 @Composable
 fun SendspinTvScreen(
     state: SendspinUiState,
     showAppLauncher: Boolean,
     showSetup: Boolean,
+    lastInteractionAtMs: Long,
     onLaunchApp: (LaunchableApp) -> Unit,
     onOpenSetupFromLauncher: () -> Unit,
     onDismissSetup: () -> Unit,
@@ -88,6 +93,39 @@ fun SendspinTvScreen(
     val artworkHolder = remember(state.artworkVersion) {
         decodeArtworkWithAccent(state.artworkBytes)
     }
+
+    val metadata = state.metadata
+    val showNowPlaying = metadata != null &&
+        (metadata.displayTitle.isNotEmpty() || metadata.displayArtist.isNotEmpty() || artworkHolder.image != null)
+
+    val isPureIdle = !showNowPlaying &&
+        !state.isPlaying &&
+        !showSetup &&
+        !showAppLauncher &&
+        !state.outChannelHeld &&
+        state.pairingOverlay == PairingOverlayState.Hidden
+
+    // Fade idle screen smoothly to pure black after 2 minutes of inactivity (OLED / dark-room friendly)
+    var isIdleDimmed by remember { mutableStateOf(false) }
+    LaunchedEffect(isPureIdle, lastInteractionAtMs) {
+        isIdleDimmed = false
+        if (isPureIdle) {
+            delay(IDLE_DIM_TIMEOUT_MS)
+            isIdleDimmed = true
+        }
+    }
+
+    val idleVisibility by animateFloatAsState(
+        targetValue = if (isIdleDimmed) 0f else 1f,
+        animationSpec = tween(durationMillis = if (isIdleDimmed) 2_000 else 400),
+        label = "idleDimAlpha",
+    )
+
+    val canvasBackground by animateColorAsState(
+        targetValue = if (isIdleDimmed) Color.Black else BackgroundBase,
+        animationSpec = tween(durationMillis = if (isIdleDimmed) 2_000 else 400),
+        label = "canvasBg",
+    )
 
     val animatedAccent by animateColorAsState(
         targetValue = if (state.outChannelHeld) DefaultAccent else artworkHolder.accentColor,
@@ -109,21 +147,24 @@ fun SendspinTvScreen(
     Box(
         modifier = Modifier
             .fillMaxSize()
-            .background(BackgroundBase),
+            .background(canvasBackground),
     ) {
-        // Soft ambient radial glow behind the album art side
-        Canvas(modifier = Modifier.fillMaxSize()) {
-            drawRect(
-                brush = Brush.radialGradient(
-                    colors = listOf(
-                        animatedAccent.copy(alpha = 0.28f),
-                        animatedAccent.copy(alpha = 0.08f),
-                        Color.Transparent,
-                    ),
-                    center = Offset(size.width * 0.28f, size.height * 0.50f),
-                    radius = size.width * 0.65f,
+        // Soft ambient radial glow behind the album art side (fades to zero when idle-dimmed)
+        val glowScale = if (showNowPlaying || state.outChannelHeld) 1f else idleVisibility
+        if (glowScale > 0.001f) {
+            Canvas(modifier = Modifier.fillMaxSize()) {
+                drawRect(
+                    brush = Brush.radialGradient(
+                        colors = listOf(
+                            animatedAccent.copy(alpha = 0.28f * glowScale),
+                            animatedAccent.copy(alpha = 0.08f * glowScale),
+                            Color.Transparent,
+                        ),
+                        center = Offset(size.width * 0.28f, size.height * 0.50f),
+                        radius = size.width * 0.65f,
+                    )
                 )
-            )
+            }
         }
 
         // Spec out-channel hold: while pairing window or dynamic pairing code is active,
@@ -131,10 +172,6 @@ fun SendspinTvScreen(
         if (state.outChannelHeld) {
             PairingHoldScreen(overlay = state.pairingOverlay)
         } else {
-            val metadata = state.metadata
-            val showNowPlaying = metadata != null &&
-                (metadata.displayTitle.isNotEmpty() || metadata.displayArtist.isNotEmpty() || artworkHolder.image != null)
-
             if (showNowPlaying) {
                 NowPlayingContent(
                     metadata = metadata,
@@ -145,12 +182,13 @@ fun SendspinTvScreen(
                         .fillMaxSize()
                         .offset { IntOffset(shiftX, shiftY) },
                 )
-            } else {
+            } else if (idleVisibility > 0.001f) {
                 IdleScreen(
                     clientName = state.clientName,
                     connection = state.connection,
                     modifier = Modifier
                         .fillMaxSize()
+                        .alpha(idleVisibility)
                         .offset { IntOffset(shiftX, shiftY) },
                 )
             }

@@ -1,10 +1,15 @@
 package dev.sendspintv.protocol
 
 import android.content.Context
+import android.net.ConnectivityManager
+import android.net.LinkProperties
+import android.net.Network
 import android.net.nsd.NsdManager
 import android.net.nsd.NsdServiceInfo
 import android.net.wifi.WifiManager
 import android.util.Log
+import dev.sendspintv.audio.AudioRouteMonitor
+import dev.sendspintv.audio.FlacChunkDecoder
 import dev.sendspintv.crypto.ConfigStore
 import dev.sendspintv.crypto.ConnectionMode
 import kotlinx.coroutines.CoroutineScope
@@ -48,11 +53,16 @@ class SendspinClientManager(
     private val context: Context,
     private val config: ConfigStore,
     private val audioSink: AudioOutputSink,
+    private val routeKeyProvider: () -> String = { AudioRouteMonitor.DEFAULT_ROUTE_KEY },
+    private val onPlaybackStartedCallback: () -> Unit = {},
 ) : SessionCallbacks {
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private val nsdManager = context.getSystemService(Context.NSD_SERVICE) as? NsdManager
     private val wifiManager = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
+    private val connectivityManager =
+        context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+    private val flacSupported: Boolean = FlacChunkDecoder.isAvailable()
 
     private val _uiState = MutableStateFlow(buildInitialUiState())
     val uiState: StateFlow<SendspinUiState> = _uiState.asStateFlow()
@@ -65,6 +75,12 @@ class SendspinClientManager(
     private var multicastLock: WifiManager.MulticastLock? = null
     private var registrationListener: NsdManager.RegistrationListener? = null
     private var discoveryListener: NsdManager.DiscoveryListener? = null
+    private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var networkRecoveryJob: Job? = null
+    @Volatile
+    private var lastKnownIp: String = resolveLocalIpv4()
+    @Volatile
+    private var networkWasLost: Boolean = false
 
     private var clientJob: Job? = null
     private var activeClientWebSocket: WebSocket? = null
@@ -85,11 +101,13 @@ class SendspinClientManager(
         if (isStarted) return
         isStarted = true
         acquireMulticastLock()
+        registerNetworkCallback()
         startCurrentMode()
     }
 
     fun stop() {
         isStarted = false
+        unregisterNetworkCallback()
         stopCurrentMode(goodbyeReason = "shutdown")
         releaseMulticastLock()
     }
@@ -102,6 +120,12 @@ class SendspinClientManager(
     fun setAvailable(available: Boolean) {
         synchronized(sessionLock) {
             admittedSession?.setAvailable(available)
+        }
+    }
+
+    fun onAudioRouteChanged(routeKey: String) {
+        synchronized(sessionLock) {
+            admittedSession?.onAudioRouteChanged(routeKey)
         }
     }
 
@@ -279,6 +303,8 @@ class SendspinClientManager(
                 audioSink = audioSink,
                 callbacks = this@SendspinClientManager,
                 scope = scope,
+                flacSupported = flacSupported,
+                routeKeyProvider = routeKeyProvider,
             )
             provisionalSessions[conn] = session
             session.start()
@@ -407,6 +433,8 @@ class SendspinClientManager(
                     audioSink = audioSink,
                     callbacks = this@SendspinClientManager,
                     scope = scope,
+                    flacSupported = flacSupported,
+                    routeKeyProvider = routeKeyProvider,
                 )
                 sessionRef = session
                 session.start()
@@ -589,6 +617,88 @@ class SendspinClientManager(
         if (config.connectionMode == ConnectionMode.SERVER_INITIATED && isStarted) {
             unregisterMdnsService()
             registerMdnsService(config.listenPort)
+        }
+    }
+
+    override fun onPlaybackStarted(session: SendspinSession) {
+        synchronized(sessionLock) {
+            if (admittedSession !== session) return
+        }
+        onPlaybackStartedCallback()
+    }
+
+    private fun registerNetworkCallback() {
+        val cm = connectivityManager ?: return
+        if (networkCallback != null) return
+        val cb = object : ConnectivityManager.NetworkCallback() {
+            override fun onAvailable(network: Network) {
+                scheduleNetworkRecovery(reason = "available")
+            }
+
+            override fun onLinkPropertiesChanged(network: Network, linkProperties: LinkProperties) {
+                scheduleNetworkRecovery(reason = "link_changed")
+            }
+
+            override fun onLost(network: Network) {
+                networkWasLost = true
+            }
+        }
+        networkCallback = cb
+        try {
+            cm.registerDefaultNetworkCallback(cb)
+        } catch (e: Exception) {
+            Log.w(TAG, "registerDefaultNetworkCallback failed: ${e.message}")
+        }
+    }
+
+    private fun unregisterNetworkCallback() {
+        networkRecoveryJob?.cancel()
+        networkRecoveryJob = null
+        val cb = networkCallback ?: return
+        networkCallback = null
+        try {
+            connectivityManager?.unregisterNetworkCallback(cb)
+        } catch (_: Exception) {
+        }
+    }
+
+    private fun scheduleNetworkRecovery(reason: String) {
+        if (!isStarted) return
+        networkRecoveryJob?.cancel()
+        networkRecoveryJob = scope.launch {
+            delay(1_500L)
+            if (!isStarted) return@launch
+            val newIp = resolveLocalIpv4()
+            val ipChanged = newIp != "0.0.0.0" && newIp != lastKnownIp
+            val recovered = networkWasLost && newIp != "0.0.0.0"
+            if (!ipChanged && !recovered) return@launch
+
+            Log.i(TAG, "Network recovery ($reason): $lastKnownIp -> $newIp")
+            lastKnownIp = newIp
+            networkWasLost = false
+
+            when (config.connectionMode) {
+                ConnectionMode.SERVER_INITIATED -> {
+                    // Refresh mDNS advertisement & displayed IP without disrupting an already healthy session
+                    unregisterMdnsService()
+                    registerMdnsService(config.listenPort)
+                    val isConnected = synchronized(sessionLock) { admittedSession != null }
+                    if (!isConnected) {
+                        _uiState.update {
+                            it.copy(connection = ConnectionUiState.WaitingForServer(newIp, config.listenPort))
+                        }
+                    }
+                }
+                ConnectionMode.CLIENT_INITIATED -> {
+                    val isConnected = synchronized(sessionLock) { admittedSession != null }
+                    if (!isConnected) {
+                        stopMdnsDiscovery()
+                        clientJob?.cancel()
+                        clientJob = null
+                        startClientInitiatedMode()
+                    }
+                }
+            }
         }
     }
 

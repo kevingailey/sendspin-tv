@@ -45,6 +45,7 @@ data class AudioStreamConfig(
     val sampleRate: Int,
     val channels: Int,
     val bitDepth: Int,
+    val codecHeader: ByteArray? = null,
 )
 
 data class AudioChunk(
@@ -52,6 +53,7 @@ data class AudioChunk(
     val sendAheadUs: Long,
     val arrivalClientUs: Long,
     val data: ByteArray,
+    val format: AudioStreamConfig? = null,
 )
 
 sealed interface ConnectionUiState {

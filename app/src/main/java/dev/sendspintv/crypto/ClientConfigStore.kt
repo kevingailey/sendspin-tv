@@ -36,6 +36,9 @@ interface ConfigStore {
     var outputDelayMs: Int
     var lastPlaybackServerId: String?
 
+    fun getOutputDelayMs(routeKey: String): Int
+    fun setOutputDelayMs(routeKey: String, delayMs: Int)
+
     fun getPairingRecords(): List<PairingRecord>
     fun findLongTermPskByPskId(pskId: String): Pair<String, ByteArray>?
     fun savePairingRecord(serverId: String, longTermPsk: ByteArray, activeServerIds: Set<String> = emptySet())
@@ -118,6 +121,23 @@ class AndroidConfigStore(context: Context) : ConfigStore {
     override var outputDelayMs: Int
         get() = prefs.getInt(KEY_OUTPUT_DELAY_MS, 0).coerceIn(0, 5000)
         set(value) = prefs.edit().putInt(KEY_OUTPUT_DELAY_MS, value.coerceIn(0, 5000)).apply()
+
+    override fun getOutputDelayMs(routeKey: String): Int {
+        val key = KEY_ROUTE_DELAY_PREFIX + routeKey
+        return if (prefs.contains(key)) {
+            prefs.getInt(key, 0).coerceIn(0, 5000)
+        } else {
+            outputDelayMs
+        }
+    }
+
+    override fun setOutputDelayMs(routeKey: String, delayMs: Int) {
+        val clamped = delayMs.coerceIn(0, 5000)
+        prefs.edit()
+            .putInt(KEY_ROUTE_DELAY_PREFIX + routeKey, clamped)
+            .putInt(KEY_OUTPUT_DELAY_MS, clamped)
+            .apply()
+    }
 
     override var lastPlaybackServerId: String?
         get() = prefs.getString(KEY_LAST_PLAYBACK_SERVER, null)
@@ -208,6 +228,7 @@ class AndroidConfigStore(context: Context) : ConfigStore {
         private const val KEY_VOLUME = "volume"
         private const val KEY_MUTED = "muted"
         private const val KEY_OUTPUT_DELAY_MS = "output_delay_ms"
+        private const val KEY_ROUTE_DELAY_PREFIX = "route_delay_ms_"
         private const val KEY_LAST_PLAYBACK_SERVER = "last_playback_server_id"
     }
 }
