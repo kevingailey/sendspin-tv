@@ -16,6 +16,18 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
+      - name: Verify Tag Matches versionName
+        if: startsWith(github.ref, 'refs/tags/v')
+        shell: bash
+        run: |
+          TAG_VERSION="${GITHUB_REF_NAME#v}"
+          GRADLE_VERSION=$(grep -E 'versionName\s*=' app/build.gradle.kts | head -n 1 | sed -E 's/.*"([^"]+)".*/\1/')
+          echo "Tag version: $TAG_VERSION, Gradle versionName: $GRADLE_VERSION"
+          if [ "$TAG_VERSION" != "$GRADLE_VERSION" ]; then
+            echo "::error::Tag $GITHUB_REF_NAME does not match versionName \"$GRADLE_VERSION\" in app/build.gradle.kts"
+            exit 1
+          fi
+
       - name: Set up JDK 21
         uses: actions/setup-java@v4
         with:
@@ -33,6 +45,9 @@ jobs:
           if [ -n "$SENDSPIN_KEYSTORE_BASE64" ]; then
             echo "$SENDSPIN_KEYSTORE_BASE64" | base64 --decode > "${{ runner.temp }}/sendspin-tv-release.jks"
             echo "KEYSTORE_PATH=${{ runner.temp }}/sendspin-tv-release.jks" >> "$GITHUB_ENV"
+          elif [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            echo "::error::SENDSPIN_KEYSTORE_BASE64 secret is missing for tagged release $GITHUB_REF_NAME"
+            exit 1
           fi
 
       - name: Run Unit Tests & Build Signed R8 Release APK
@@ -41,6 +56,18 @@ jobs:
           KEY_ALIAS: ${{ secrets.SENDSPIN_KEY_ALIAS }}
           KEY_PASSWORD: ${{ secrets.SENDSPIN_KEY_PASSWORD }}
         run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
+
+      - name: Verify Signed Release APK
+        if: startsWith(github.ref, 'refs/tags/v') || env.KEYSTORE_PATH != ''
+        shell: bash
+        run: |
+          APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$APK" ]; then
+            echo "::error::Expected signed APK not found at $APK"
+            exit 1
+          fi
+          APKSIGNER=$(ls -1 "${ANDROID_HOME:-$ANDROID_SDK_ROOT}"/build-tools/*/apksigner | sort -V | tail -n 1)
+          "$APKSIGNER" verify --print-certs "$APK"
 
       - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
@@ -52,5 +79,5 @@ jobs:
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
         with:
-          files: app/build/outputs/apk/release/*.apk
+          files: app/build/outputs/apk/release/app-release.apk
           generate_release_notes: true
