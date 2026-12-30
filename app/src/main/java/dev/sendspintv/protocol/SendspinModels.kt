@@ -79,12 +79,20 @@ sealed interface PairingOverlayState {
     data class WaitingWindowOpen(val remainingSeconds: Int) : PairingOverlayState
 }
 
+data class VolumeToastEvent(
+    val volume: Int,
+    val muted: Boolean,
+    val eventId: Long,
+)
+
 data class SendspinUiState(
     val clientName: String = "Sendspin TV",
     val connectionMode: ConnectionMode = ConnectionMode.SERVER_INITIATED,
     val listenPort: Int = 8928,
     val manualServerUrl: String = "",
     val unpairedAccessEnabled: Boolean = true,
+    val blurredBackdropEnabled: Boolean = true,
+    val showTimeRemaining: Boolean = false,
     val pairedServerCount: Int = 0,
     val pairingToken: String = "",
     val connection: ConnectionUiState = ConnectionUiState.WaitingForServer("...", 8928),
@@ -92,6 +100,7 @@ data class SendspinUiState(
     val artworkBytes: ByteArray? = null,
     val artworkVersion: Long = 0L,
     val isPlaying: Boolean = false,
+    val volumeToast: VolumeToastEvent? = null,
     val pairingOverlay: PairingOverlayState = PairingOverlayState.Hidden,
     val outChannelHeld: Boolean = false,
     val serverTimeProvider: () -> Long? = { null },

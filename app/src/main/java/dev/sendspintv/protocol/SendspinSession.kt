@@ -72,6 +72,7 @@ interface SessionCallbacks {
     fun onPairingOverlayChanged(session: SendspinSession, overlay: PairingOverlayState, outChannelHeld: Boolean)
     fun onClientNameChanged(newName: String)
     fun onPlaybackStarted(session: SendspinSession) {}
+    fun onVolumeOrMuteChanged(session: SendspinSession, volume: Int, muted: Boolean) {}
     fun onSessionClosed(session: SendspinSession, reason: String)
 }
 
@@ -1408,6 +1409,7 @@ class SendspinSession(
                     if (v != null && v in 0..100) {
                         config.volume = v
                         audioSink.onVolumeChanged(config.volume, config.muted)
+                        callbacks.onVolumeOrMuteChanged(this, config.volume, config.muted)
                         changed = true
                     }
                 }
@@ -1416,6 +1418,7 @@ class SendspinSession(
                     if (m != null) {
                         config.muted = m
                         audioSink.onVolumeChanged(config.volume, config.muted)
+                        callbacks.onVolumeOrMuteChanged(this, config.volume, config.muted)
                         changed = true
                     }
                 }

@@ -6,8 +6,8 @@ Designed as a clean, always-ready "TV channel" display for Music Assistant (incl
 
 ## Features
 
-- **Minimal Fullscreen UI:** Album art, title, artist (falls back to `album_artist` / `album` for podcasts), and live extrapolated elapsed/total time with a subtle ambient color wash and OLED burn-in pixel shift. No on-screen playback buttons or system bars.
-- **Always-Ready Home Launcher & Foreground Service:** Declares `HOME` + `DEFAULT` alongside `LEANBACK_LAUNCHER` and `LAUNCHER`, runs the Sendspin listener inside a persistent `mediaPlayback` foreground service (auto-started on boot), wakes the display and snaps back to the foreground automatically when Music Assistant starts playback, and fades the idle screen to pure black after 2 minutes of inactivity.
+- **Minimal Fullscreen UI:** Near-fullscreen album art (`1024×1024`), title, artist (falls back to `album_artist` / `album` for podcasts), and live extrapolated elapsed/total (or `-remaining`) time with an optional full-bleed pre-blurred cover art backdrop, transient 1.6s volume/mute confirmation pill, and OLED burn-in pixel shift. No permanent playback buttons or system bars.
+- **Always-Ready Home Launcher, Foreground Service & Read-Only `MediaSession`:** Declares `HOME` + `DEFAULT` alongside `LEANBACK_LAUNCHER` and `LAUNCHER`, runs the Sendspin listener inside a persistent `mediaPlayback` foreground service (auto-started on boot), publishes read-only metadata/state to Android's system `MediaSession` (for Home Assistant / HDMI-CEC visibility), wakes the display and snaps back to the foreground automatically when Music Assistant starts playback, and fades the idle screen to pure black after 2 minutes of inactivity.
 - **Network Auto-Recovery:** Watches Android `ConnectivityManager` network changes to automatically refresh its displayed IP and re-advertise `_sendspin._tcp.` over mDNS after Wi-Fi/Ethernet drops or router reboots.
 - **Spec-Compliant Sendspin v1 Protocol:**
   - Roles: `player@v1`, `metadata@v1`, `artwork@v1` (no `controller@v1`).
@@ -27,8 +27,8 @@ Designed as a clean, always-ready "TV channel" display for Music Assistant (incl
 ## Build & Install
 
 ```bash
-./gradlew testDebugUnitTest assembleDebug
-adb install -r app/build/outputs/apk/debug/app-debug.apk
+./gradlew testDebugUnitTest assembleRelease
+adb install -r app/build/outputs/apk/release/app-release.apk
 ```
 
 ### Set as Default Home Launcher via ADB

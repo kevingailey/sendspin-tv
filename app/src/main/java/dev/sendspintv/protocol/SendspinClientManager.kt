@@ -151,6 +151,8 @@ class SendspinClientManager(
         listenPort: Int,
         manualServerUrl: String,
         unpairedAccessEnabled: Boolean,
+        blurredBackdropEnabled: Boolean,
+        showTimeRemaining: Boolean,
     ) {
         val nameChanged = config.clientName != clientName.trim()
         val modeChanged = config.connectionMode != connectionMode
@@ -163,6 +165,8 @@ class SendspinClientManager(
         config.listenPort = listenPort
         config.manualServerUrl = manualServerUrl
         config.unpairedAccessEnabled = unpairedAccessEnabled
+        config.blurredBackdropEnabled = blurredBackdropEnabled
+        config.showTimeRemaining = showTimeRemaining
 
         _uiState.update {
             it.copy(
@@ -171,6 +175,8 @@ class SendspinClientManager(
                 listenPort = config.listenPort,
                 manualServerUrl = config.manualServerUrl,
                 unpairedAccessEnabled = config.unpairedAccessEnabled,
+                blurredBackdropEnabled = config.blurredBackdropEnabled,
+                showTimeRemaining = config.showTimeRemaining,
                 pairedServerCount = config.getPairingRecords().size,
             )
         }
@@ -631,6 +637,16 @@ class SendspinClientManager(
         onPlaybackStartedCallback()
     }
 
+    override fun onVolumeOrMuteChanged(session: SendspinSession, volume: Int, muted: Boolean) {
+        synchronized(sessionLock) {
+            if (admittedSession !== session) return
+        }
+        _uiState.update { current ->
+            val nextId = (current.volumeToast?.eventId ?: 0L) + 1L
+            current.copy(volumeToast = VolumeToastEvent(volume = volume, muted = muted, eventId = nextId))
+        }
+    }
+
     private fun registerNetworkCallback() {
         val cm = connectivityManager ?: return
         if (networkCallback != null) return
@@ -747,6 +763,8 @@ class SendspinClientManager(
         listenPort = config.listenPort,
         manualServerUrl = config.manualServerUrl,
         unpairedAccessEnabled = config.unpairedAccessEnabled,
+        blurredBackdropEnabled = config.blurredBackdropEnabled,
+        showTimeRemaining = config.showTimeRemaining,
         pairedServerCount = config.getPairingRecords().size,
         pairingToken = config.pairingToken,
         connection = ConnectionUiState.WaitingForServer(resolveLocalIpv4(), config.listenPort),

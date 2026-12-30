@@ -55,6 +55,8 @@ fun SetupOverlay(
         listenPort: Int,
         manualServerUrl: String,
         unpairedAccessEnabled: Boolean,
+        blurredBackdropEnabled: Boolean,
+        showTimeRemaining: Boolean,
     ) -> Unit,
     onOpenPairingWindow: () -> Unit,
     onClearPairings: () -> Unit,
@@ -65,6 +67,8 @@ fun SetupOverlay(
     var portText by remember(state.listenPort) { mutableStateOf(state.listenPort.toString()) }
     var urlText by remember(state.manualServerUrl) { mutableStateOf(state.manualServerUrl) }
     var unpairedEnabled by remember(state.unpairedAccessEnabled) { mutableStateOf(state.unpairedAccessEnabled) }
+    var blurredBackdrop by remember(state.blurredBackdropEnabled) { mutableStateOf(state.blurredBackdropEnabled) }
+    var showRemaining by remember(state.showTimeRemaining) { mutableStateOf(state.showTimeRemaining) }
 
     val saveFocus = remember { FocusRequester() }
     LaunchedEffect(Unit) {
@@ -177,6 +181,52 @@ fun SetupOverlay(
                 )
             }
 
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Blurred Art Background",
+                        color = Color(0xFFF4F5F8),
+                        fontSize = 16.sp,
+                    )
+                    Text(
+                        text = "Full-bleed dimmed blurred cover art behind Now Playing",
+                        color = Color(0xFF7D8699),
+                        fontSize = 13.sp,
+                    )
+                }
+                Switch(
+                    checked = blurredBackdrop,
+                    onCheckedChange = { blurredBackdrop = it },
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically,
+            ) {
+                Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                        text = "Show Time Remaining",
+                        color = Color(0xFFF4F5F8),
+                        fontSize = 16.sp,
+                    )
+                    Text(
+                        text = "Display -mm:ss time left instead of total episode length",
+                        color = Color(0xFF7D8699),
+                        fontSize = 13.sp,
+                    )
+                }
+                Switch(
+                    checked = showRemaining,
+                    onCheckedChange = { showRemaining = it },
+                )
+            }
+
             // Pairing controls & token
             Column(
                 modifier = Modifier
@@ -232,7 +282,7 @@ fun SetupOverlay(
                     Button(
                         onClick = {
                             val parsedPort = portText.toIntOrNull()?.coerceIn(1024, 65535) ?: 8928
-                            onSave(nameText, mode, parsedPort, urlText, unpairedEnabled)
+                            onSave(nameText, mode, parsedPort, urlText, unpairedEnabled, blurredBackdrop, showRemaining)
                             onDismiss()
                         },
                         colors = ButtonDefaults.buttonColors(

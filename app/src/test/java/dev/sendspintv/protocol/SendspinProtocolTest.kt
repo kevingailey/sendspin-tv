@@ -427,6 +427,8 @@ class SendspinProtocolTest {
         override var muted: Boolean = false
         override var outputDelayMs: Int = 0
         override var lastPlaybackServerId: String? = null
+        override var blurredBackdropEnabled: Boolean = true
+        override var showTimeRemaining: Boolean = false
 
         private val routeDelays = mutableMapOf<String, Int>()
         override fun getOutputDelayMs(routeKey: String): Int = routeDelays[routeKey] ?: outputDelayMs

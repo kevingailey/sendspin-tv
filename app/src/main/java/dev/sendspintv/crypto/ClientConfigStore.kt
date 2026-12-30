@@ -35,6 +35,8 @@ interface ConfigStore {
     var muted: Boolean
     var outputDelayMs: Int
     var lastPlaybackServerId: String?
+    var blurredBackdropEnabled: Boolean
+    var showTimeRemaining: Boolean
 
     fun getOutputDelayMs(routeKey: String): Int
     fun setOutputDelayMs(routeKey: String, delayMs: Int)
@@ -143,6 +145,14 @@ class AndroidConfigStore(context: Context) : ConfigStore {
         get() = prefs.getString(KEY_LAST_PLAYBACK_SERVER, null)
         set(value) = prefs.edit().putString(KEY_LAST_PLAYBACK_SERVER, value).apply()
 
+    override var blurredBackdropEnabled: Boolean
+        get() = prefs.getBoolean(KEY_BLURRED_BACKDROP, true)
+        set(value) = prefs.edit().putBoolean(KEY_BLURRED_BACKDROP, value).apply()
+
+    override var showTimeRemaining: Boolean
+        get() = prefs.getBoolean(KEY_SHOW_TIME_REMAINING, false)
+        set(value) = prefs.edit().putBoolean(KEY_SHOW_TIME_REMAINING, value).apply()
+
     @Synchronized
     override fun getPairingRecords(): List<PairingRecord> {
         val raw = prefs.getString(KEY_PAIRING_RECORDS, null) ?: return emptyList()
@@ -230,5 +240,7 @@ class AndroidConfigStore(context: Context) : ConfigStore {
         private const val KEY_OUTPUT_DELAY_MS = "output_delay_ms"
         private const val KEY_ROUTE_DELAY_PREFIX = "route_delay_ms_"
         private const val KEY_LAST_PLAYBACK_SERVER = "last_playback_server_id"
+        private const val KEY_BLURRED_BACKDROP = "blurred_backdrop_enabled"
+        private const val KEY_SHOW_TIME_REMAINING = "show_time_remaining"
     }
 }

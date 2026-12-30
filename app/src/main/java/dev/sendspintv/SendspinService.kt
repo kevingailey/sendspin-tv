@@ -23,6 +23,10 @@ import dev.sendspintv.audio.SyncAudioPlayer
 import dev.sendspintv.crypto.AndroidConfigStore
 import dev.sendspintv.protocol.SendspinClientManager
 import dev.sendspintv.protocol.SendspinUiState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.StateFlow
 
 /**
@@ -38,9 +42,12 @@ class SendspinService : Service() {
 
     private val binder = LocalBinder()
 
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+
     private lateinit var configStore: AndroidConfigStore
     private lateinit var routeMonitor: AudioRouteMonitor
     private lateinit var audioPlayer: SyncAudioPlayer
+    private lateinit var mediaSessionPublisher: ReadOnlyMediaSessionPublisher
     lateinit var clientManager: SendspinClientManager
         private set
 
@@ -81,6 +88,11 @@ class SendspinService : Service() {
         setupAudioFocus()
         routeMonitor.start()
         clientManager.start()
+        mediaSessionPublisher = ReadOnlyMediaSessionPublisher(
+            context = applicationContext,
+            uiStateFlow = clientManager.uiState,
+            scope = serviceScope,
+        ).also { it.start() }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -91,6 +103,8 @@ class SendspinService : Service() {
     override fun onBind(intent: Intent?): IBinder = binder
 
     override fun onDestroy() {
+        mediaSessionPublisher.release()
+        serviceScope.cancel()
         abandonAudioFocus()
         routeMonitor.stop()
         clientManager.destroy()

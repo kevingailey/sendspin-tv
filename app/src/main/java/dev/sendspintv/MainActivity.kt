@@ -99,13 +99,15 @@ class MainActivity : ComponentActivity() {
                     showSetup = true
                 },
                 onDismissSetup = { showSetup = false },
-                onSaveSettings = { name, mode, port, url, unpaired ->
+                onSaveSettings = { name, mode, port, url, unpaired, blurredBg, showRemaining ->
                     boundService?.clientManager?.applySettings(
                         clientName = name,
                         connectionMode = mode,
                         listenPort = port,
                         manualServerUrl = url,
                         unpairedAccessEnabled = unpaired,
+                        blurredBackdropEnabled = blurredBg,
+                        showTimeRemaining = showRemaining,
                     )
                 },
                 onOpenPairingWindow = { boundService?.clientManager?.openPairingWindow() },

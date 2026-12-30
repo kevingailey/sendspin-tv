@@ -16,9 +16,17 @@
     kotlinx.serialization.KSerializer serializer(...);
 }
 
-# BouncyCastle low-level crypto
+# BouncyCastle low-level crypto & RFC 7748 X25519 field arithmetic
 -dontwarn org.bouncycastle.**
--keep class org.bouncycastle.crypto.** { *; }
+-keep class org.bouncycastle.crypto.digests.SHA256Digest { *; }
+-keep class org.bouncycastle.crypto.digests.SHA512Digest { *; }
+-keep class org.bouncycastle.crypto.macs.HMac { *; }
+-keep class org.bouncycastle.crypto.modes.ChaCha20Poly1305 { *; }
+-keep class org.bouncycastle.math.ec.rfc7748.** { *; }
 
-# Java-WebSocket
+# Java-WebSocket & OkHttp optional platform warnings
 -dontwarn org.slf4j.**
+-dontwarn org.conscrypt.**
+-dontwarn org.openjsse.**
+-dontwarn org.codehaus.mojo.animal_sniffer.**
+-dontwarn okhttp3.internal.platform.**
