@@ -227,6 +227,40 @@ fun SetupOverlay(
                 )
             }
 
+            // Live audio & clock diagnostics strip (invisible during playback)
+            val diag = state.diagnostics
+            val clockText = diag.clockUncertaintyMs?.let { "±%.1f ms".format(it) } ?: "Syncing…"
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(Color(0xFF0B0D14))
+                    .padding(14.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp),
+            ) {
+                Text(
+                    text = "Diagnostics",
+                    color = Color(0xFF9AA4B8),
+                    fontSize = 13.sp,
+                )
+                Text(
+                    text = "Codec: ${diag.activeCodec}   ·   Clock: $clockText   ·   Buffer: ${diag.minBufferMs} ms",
+                    style = TextStyle(
+                        color = Color(0xFFD0D9EA),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                )
+                Text(
+                    text = "Audio Route: ${diag.audioRoute}   ·   Output Delay: ${diag.outputDelayMs} ms",
+                    style = TextStyle(
+                        color = Color(0xFFB4C0D6),
+                        fontSize = 12.sp,
+                        fontFamily = FontFamily.Monospace,
+                    ),
+                )
+            }
+
             // Pairing controls & token
             Column(
                 modifier = Modifier

@@ -24,6 +24,25 @@ object PairingToken {
         return "SP:0" + encodeBody(payload)
     }
 
+    /**
+     * Encodes a version-1 dynamic QR pairing token: `SP:1` + base32(`code24`) with `2 -> 9`.
+     */
+    fun encodeVersion1(code24: ByteArray): String {
+        require(code24.size == 24)
+        return "SP:1" + encodeBody(code24)
+    }
+
+    /**
+     * Derives the raw 24-byte dynamic pairing code for `qr_code` emission format:
+     * `digest[0..23]` of `SHA-256("sendspin-pairing-code-derive-v1" || h || nonceA || nonceB)`.
+     */
+    fun deriveDynamicQrCodeBytes(handshakeHash: ByteArray, nonceA: ByteArray, nonceB: ByteArray): ByteArray {
+        require(handshakeHash.size == 32)
+        require(nonceA.size == 32)
+        require(nonceB.size == 32)
+        return CryptoPrimitives.sha256(DERIVE_LABEL, handshakeHash, nonceA, nonceB).copyOf(24)
+    }
+
     internal fun encodeBody(payload: ByteArray): String {
         val sb = StringBuilder((payload.size * 8 + 4) / 5)
         var buffer = 0

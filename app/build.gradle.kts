@@ -13,8 +13,8 @@ android {
         applicationId = "dev.sendspintv"
         minSdk = 26
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.1.0"
+        versionCode = 3
+        versionName = "1.2.0"
     }
 
     val customKeystorePath = System.getenv("KEYSTORE_PATH")
@@ -97,6 +97,7 @@ dependencies {
     implementation(libs.okhttp)
     implementation(libs.java.websocket)
     implementation(libs.bouncycastle.prov)
+    implementation(libs.zxing.core)
 
     debugImplementation(libs.androidx.compose.ui.tooling)
 

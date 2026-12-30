@@ -1,10 +1,14 @@
-name: Build & Test
+name: Build & Release
 
 on:
   push:
     branches: [main]
+    tags: ['v*']
   pull_request:
     branches: [main]
+
+permissions:
+  contents: write
 
 jobs:
   build:
@@ -24,8 +28,15 @@ jobs:
       - name: Run Unit Tests & Build R8 Release APK
         run: ./gradlew testDebugUnitTest assembleRelease --no-daemon
 
-      - name: Upload Release APK
+      - name: Upload Release APK Artifact
         uses: actions/upload-artifact@v4
         with:
           name: sendspin-tv-release-apk
           path: app/build/outputs/apk/release/*.apk
+
+      - name: Publish GitHub Release on Tag
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: app/build/outputs/apk/release/*.apk
+          generate_release_notes: true

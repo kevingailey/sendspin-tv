@@ -76,8 +76,21 @@ sealed interface PairingOverlayState {
         val formattedCode: String,
         val round: Int,
     ) : PairingOverlayState
+    data class ShowingQrCode(
+        val serverName: String,
+        val token: String,
+        val round: Int,
+    ) : PairingOverlayState
     data class WaitingWindowOpen(val remainingSeconds: Int) : PairingOverlayState
 }
+
+data class DiagnosticsSnapshot(
+    val activeCodec: String = "Idle",
+    val clockUncertaintyMs: Double? = null,
+    val minBufferMs: Int = SendspinSession.MIN_BUFFER_MS,
+    val audioRoute: String = "default",
+    val outputDelayMs: Int = 0,
+)
 
 data class VolumeToastEvent(
     val volume: Int,
@@ -101,6 +114,7 @@ data class SendspinUiState(
     val artworkVersion: Long = 0L,
     val isPlaying: Boolean = false,
     val volumeToast: VolumeToastEvent? = null,
+    val diagnostics: DiagnosticsSnapshot = DiagnosticsSnapshot(),
     val pairingOverlay: PairingOverlayState = PairingOverlayState.Hidden,
     val outChannelHeld: Boolean = false,
     val serverTimeProvider: () -> Long? = { null },

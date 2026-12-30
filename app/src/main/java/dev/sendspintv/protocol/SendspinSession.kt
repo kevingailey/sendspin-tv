@@ -73,6 +73,7 @@ interface SessionCallbacks {
     fun onClientNameChanged(newName: String)
     fun onPlaybackStarted(session: SendspinSession) {}
     fun onVolumeOrMuteChanged(session: SendspinSession, volume: Int, muted: Boolean) {}
+    fun onDiagnosticsUpdated(session: SendspinSession, diagnostics: DiagnosticsSnapshot) {}
     fun onSessionClosed(session: SendspinSession, reason: String)
 }
 
@@ -193,10 +194,13 @@ class SendspinSession(
 
     private data class DynamicPairingAttempt(
         val pairingIndex: Int,
+        val format: String,
         val nonceB: ByteArray,
         val commitB: ByteArray,
         var nonceA: ByteArray? = null,
-        var derivedCode: String? = null,
+        var derivedDigits: String? = null,
+        var derivedQrToken: String? = null,
+        var prsBytes: ByteArray? = null,
         var round: Int = 0,
         var currentSid: ByteArray? = null,
         var currentIsk: ByteArray? = null,
@@ -376,6 +380,7 @@ class SendspinSession(
             if (initialStateSent && phase == Phase.ACTIVE && ROLE_PLAYER in activeRoles) {
                 sendClientState(includeClient = false, includePlayer = true, includeArtwork = false)
             }
+            emitDiagnosticsLocked()
         }
     }
 
@@ -388,8 +393,9 @@ class SendspinSession(
             audioSink.onOutputHoldChanged(true)
 
             val pendingMethod = pendingPairingMethod
-            if (pendingMethod == "dynamic_pairing_code" && pendingPairingFormat == "digits") {
-                startDynamicPairingAttempt(pendingPairingActivationIndex)
+            val pendingFmt = pendingPairingFormat
+            if (pendingMethod == "dynamic_pairing_code" && (pendingFmt == "digits" || pendingFmt == "qr_code")) {
+                startDynamicPairingAttempt(pendingPairingActivationIndex, pendingFmt)
             } else {
                 callbacks.onPairingOverlayChanged(
                     this,
@@ -740,7 +746,10 @@ class SendspinSession(
                 })
                 put("dynamic_pairing_code", buildJsonObject {
                     put("out_channels", buildJsonArray { add(JsonPrimitive("display")) })
-                    put("formats", buildJsonArray { add(JsonPrimitive("digits")) })
+                    put("formats", buildJsonArray {
+                        add(JsonPrimitive("digits"))
+                        add(JsonPrimitive("qr_code"))
+                    })
                 })
             })
             put("unpaired_access", buildJsonObject {
@@ -822,7 +831,7 @@ class SendspinSession(
                 PskCategory.SENTINEL -> pairMethod == "dynamic_pairing_code"
                 PskCategory.LONG_TERM -> false
             }
-            val formatValid = pairMethod != "dynamic_pairing_code" || pairFormat == "digits"
+            val formatValid = pairMethod != "dynamic_pairing_code" || pairFormat == "digits" || pairFormat == "qr_code"
             if (!methodValidForPsk || !formatValid) {
                 sendPairAbort(pairingIndex, "method_not_supported")
                 return
@@ -917,8 +926,8 @@ class SendspinSession(
                     pendingPairingActivationIndex = pairingIndex
                     val windowOpen = System.currentTimeMillis() < pairingWindowOpenUntilMs &&
                         pairingWindowRoundsUsed < MAX_DYNAMIC_ROUNDS
-                    if (windowOpen) {
-                        startDynamicPairingAttempt(pairingIndex)
+                    if (windowOpen && (pairFormat == "digits" || pairFormat == "qr_code")) {
+                        startDynamicPairingAttempt(pairingIndex, pairFormat)
                     } else {
                         sendEncryptedJson("client/pair-pending", buildJsonObject {
                             put("pairing_index", pairingIndex)
@@ -960,11 +969,12 @@ class SendspinSession(
         startAttemptTimeout(pairingIndex)
     }
 
-    private fun startDynamicPairingAttempt(pIndex: Int) {
+    private fun startDynamicPairingAttempt(pIndex: Int, format: String) {
         val nonceB = CryptoPrimitives.randomBytes(32)
         val commitB = PairingToken.computeCommitB(nonceB)
         dynamicAttempt = DynamicPairingAttempt(
             pairingIndex = pIndex,
+            format = format,
             nonceB = nonceB,
             commitB = commitB,
         )
@@ -1018,16 +1028,28 @@ class SendspinSession(
             }
             val h = transport?.handshakeHash ?: return
             attempt.nonceA = nonceA
-            attempt.derivedCode = PairingToken.deriveDynamicDigits(h, nonceA, attempt.nonceB)
+            if (attempt.format == "qr_code") {
+                val qrBytes = PairingToken.deriveDynamicQrCodeBytes(h, nonceA, attempt.nonceB)
+                attempt.prsBytes = qrBytes
+                attempt.derivedQrToken = PairingToken.encodeVersion1(qrBytes)
+            } else {
+                val digits = PairingToken.deriveDynamicDigits(h, nonceA, attempt.nonceB)
+                attempt.derivedDigits = digits
+                attempt.prsBytes = digits.encodeToByteArray()
+            }
         }
         attempt.awaitingServerPairInit = false
         attempt.awaitingServerPairAuth = true
-        val formatted = PairingToken.formatDigitsForDisplay(attempt.derivedCode ?: "")
-        callbacks.onPairingOverlayChanged(
-            this,
-            PairingOverlayState.ShowingCode(serverName, formatted, attempt.round),
-            outChannelHeld = true,
-        )
+        val overlay = if (attempt.format == "qr_code") {
+            PairingOverlayState.ShowingQrCode(serverName, attempt.derivedQrToken ?: "", attempt.round)
+        } else {
+            PairingOverlayState.ShowingCode(
+                serverName,
+                PairingToken.formatDigitsForDisplay(attempt.derivedDigits ?: ""),
+                attempt.round,
+            )
+        }
+        callbacks.onPairingOverlayChanged(this, overlay, outChannelHeld = true)
     }
 
     private fun handleServerPairAuth(payload: JsonObject) {
@@ -1047,10 +1069,10 @@ class SendspinSession(
             return
         }
         val h = transport?.handshakeHash ?: return
-        val code = attempt.derivedCode ?: return
+        val prs = attempt.prsBytes ?: return
         val sid = CPaceX25519.buildSid(h, attempt.pairingIndex, attempt.round)
         val result = CPaceX25519.runResponderRound(
-            prs = code.encodeToByteArray(),
+            prs = prs,
             sid = sid,
             ya = ya,
         ) ?: run {
@@ -1243,6 +1265,7 @@ class SendspinSession(
             if (!initialStateSent && timeFilter.isReady && activeRoles.isNotEmpty() && phase == Phase.ACTIVE) {
                 sendInitialClientStateLocked()
             }
+            emitDiagnosticsLocked()
         }
     }
 
@@ -1435,6 +1458,7 @@ class SendspinSession(
             }
             if (changed) {
                 sendClientState(includeClient = false, includePlayer = true, includeArtwork = false)
+                emitDiagnosticsLocked()
             }
         }
     }
@@ -1479,6 +1503,7 @@ class SendspinSession(
                 jitterEstimator.reset()
                 callbacks.onPlaybackStarted(this)
             }
+            emitDiagnosticsLocked()
         }
 
         val artworkObj = payload["artwork"] as? JsonObject
@@ -1512,6 +1537,7 @@ class SendspinSession(
         if (endPlayer && playerStreamActive) {
             playerStreamActive = false
             audioSink.onStreamEnd()
+            emitDiagnosticsLocked()
         }
         if (endArtwork && artworkStreamActive) {
             clearArtworkStateLocked()
@@ -1531,8 +1557,31 @@ class SendspinSession(
         val adaptedMinBufferMs = jitterEstimator.recordChunk(chunk, timeFilter)
         if (adaptedMinBufferMs != null && initialStateSent && phase == Phase.ACTIVE) {
             sendClientState(includeClient = false, includePlayer = true, includeArtwork = false)
+            emitDiagnosticsLocked()
         }
         audioSink.onAudioChunk(chunk)
+    }
+
+    private fun emitDiagnosticsLocked() {
+        val route = routeKeyProvider()
+        val cfg = currentPlayerFormat
+        val codecLabel = if (playerStreamActive && cfg != null) {
+            "${cfg.codec.uppercase()} ${cfg.sampleRate / 1000}kHz/${cfg.bitDepth}b"
+        } else {
+            "Idle"
+        }
+        val stdUs = timeFilter.offsetStdDevUs
+        val uncertaintyMs = if (timeFilter.isReady && stdUs.isFinite()) stdUs / 1_000.0 else null
+        callbacks.onDiagnosticsUpdated(
+            this,
+            DiagnosticsSnapshot(
+                activeCodec = codecLabel,
+                clockUncertaintyMs = uncertaintyMs,
+                minBufferMs = jitterEstimator.currentMinBufferMs,
+                audioRoute = route,
+                outputDelayMs = config.getOutputDelayMs(route),
+            ),
+        )
     }
 
     private fun handleBinaryArtwork(msgType: Int, payloadWithoutType: ByteArray) {

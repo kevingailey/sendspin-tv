@@ -2,6 +2,7 @@ package dev.sendspintv.ui
 
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Color as AndroidColor
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.Crossfade
 import androidx.compose.animation.animateColorAsState
@@ -54,6 +55,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.EncodeHintType
+import com.google.zxing.qrcode.QRCodeWriter
+import com.google.zxing.qrcode.decoder.ErrorCorrectionLevel
 import dev.sendspintv.protocol.ConnectionUiState
 import dev.sendspintv.protocol.PairingOverlayState
 import dev.sendspintv.protocol.SendspinUiState
@@ -72,12 +77,14 @@ private val TextSecondary = Color(0xFFA0A8B8)
 private val TextTime = Color(0xFFC6CEDE)
 private val TextSubtle = Color(0xFF5A6375)
 private const val IDLE_DIM_TIMEOUT_MS = 120_000L
+private const val PAUSE_DIM_DELAY_MS = 10_000L
 
 @Composable
 fun SendspinTvScreen(
     state: SendspinUiState,
     showAppLauncher: Boolean,
     showSetup: Boolean,
+    screenBlackout: Boolean,
     lastInteractionAtMs: Long,
     onLaunchApp: (LaunchableApp) -> Unit,
     onOpenSetupFromLauncher: () -> Unit,
@@ -131,6 +138,36 @@ fun SendspinTvScreen(
         }
     }
 
+    val isPaused = showNowPlaying &&
+        (!state.isPlaying || metadata.progress?.playbackSpeed == 0)
+
+    // Subtle visual pause cue: softly dim artwork & text after 10s paused (zero icons/badges)
+    var isPauseDimmed by remember { mutableStateOf(false) }
+    LaunchedEffect(isPaused) {
+        isPauseDimmed = false
+        if (isPaused) {
+            delay(PAUSE_DIM_DELAY_MS)
+            isPauseDimmed = true
+        }
+    }
+    val pauseBrightness by animateFloatAsState(
+        targetValue = if (isPauseDimmed) 0.66f else 1f,
+        animationSpec = tween(durationMillis = if (isPauseDimmed) 1_200 else 350),
+        label = "pauseDim",
+    )
+
+    // Night-mode screen blackout (audio continues playing with pure black screen)
+    val effectiveBlackout = screenBlackout &&
+        !state.outChannelHeld &&
+        !showSetup &&
+        !showAppLauncher &&
+        state.pairingOverlay == PairingOverlayState.Hidden
+    val blackoutAlpha by animateFloatAsState(
+        targetValue = if (effectiveBlackout) 1f else 0f,
+        animationSpec = tween(durationMillis = if (effectiveBlackout) 600 else 300),
+        label = "screenBlackout",
+    )
+
     val idleVisibility by animateFloatAsState(
         targetValue = if (isIdleDimmed) 0f else 1f,
         animationSpec = tween(durationMillis = if (isIdleDimmed) 2_000 else 400),
@@ -149,10 +186,10 @@ fun SendspinTvScreen(
         label = "ambientAccent",
     )
 
-    // Gentle OLED burn-in protection: GPU render-thread shift (±4 px), paused while idle-dimmed
+    // Gentle OLED burn-in protection: GPU render-thread shift (±4 px), paused while idle-dimmed or blacked out
     var burnInPhase by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(isIdleDimmed) {
-        if (isIdleDimmed) return@LaunchedEffect
+    LaunchedEffect(isIdleDimmed, effectiveBlackout) {
+        if (isIdleDimmed || effectiveBlackout) return@LaunchedEffect
         while (true) {
             delay(15_000L)
             burnInPhase += 0.13f
@@ -187,7 +224,7 @@ fun SendspinTvScreen(
                             filterQuality = FilterQuality.Medium,
                             modifier = Modifier
                                 .fillMaxSize()
-                                .graphicsLayer { alpha = 0.30f },
+                                .graphicsLayer { alpha = 0.30f * pauseBrightness },
                         )
                         // Subtle dark vignette preserving high readability for title/artist/time
                         Box(
@@ -241,6 +278,7 @@ fun SendspinTvScreen(
                     modifier = Modifier
                         .fillMaxSize()
                         .graphicsLayer {
+                            alpha = pauseBrightness
                             translationX = shiftX
                             translationY = shiftY
                         },
@@ -294,6 +332,15 @@ fun SendspinTvScreen(
                 onOpenPairingWindow = onOpenPairingWindow,
                 onClearPairings = onClearPairings,
                 onOpenAndroidSettings = onOpenAndroidSettings,
+            )
+        }
+
+        if (blackoutAlpha > 0.001f) {
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .graphicsLayer { alpha = blackoutAlpha }
+                    .background(Color.Black),
             )
         }
     }
@@ -647,6 +694,44 @@ private fun PairingHoldScreen(overlay: PairingOverlayState) {
                         fontSize = 18.sp,
                     )
                 }
+                is PairingOverlayState.ShowingQrCode -> {
+                    var qrBitmap by remember(overlay.token) { mutableStateOf<ImageBitmap?>(null) }
+                    LaunchedEffect(overlay.token) {
+                        qrBitmap = withContext(Dispatchers.Default) {
+                            generateQrBitmap(overlay.token, sizePx = 360)
+                        }
+                    }
+                    Text(
+                        text = "Pair with ${overlay.serverName}",
+                        color = TextSecondary,
+                        fontSize = 24.sp,
+                    )
+                    Spacer(modifier = Modifier.height(24.dp))
+                    val bmp = qrBitmap
+                    if (bmp != null) {
+                        Box(
+                            modifier = Modifier
+                                .size(260.dp)
+                                .clip(RoundedCornerShape(16.dp))
+                                .background(Color.White)
+                                .padding(14.dp),
+                            contentAlignment = Alignment.Center,
+                        ) {
+                            Image(
+                                bitmap = bmp,
+                                contentDescription = "Pairing QR code",
+                                filterQuality = FilterQuality.None,
+                                modifier = Modifier.fillMaxSize(),
+                            )
+                        }
+                    }
+                    Spacer(modifier = Modifier.height(22.dp))
+                    Text(
+                        text = "Scan this QR code in ${overlay.serverName} · Press Back to cancel",
+                        color = TextSubtle,
+                        fontSize = 18.sp,
+                    )
+                }
                 is PairingOverlayState.WaitingWindowOpen -> {
                     val mins = overlay.remainingSeconds / 60
                     val secs = overlay.remainingSeconds % 60
@@ -846,6 +931,31 @@ private fun extractCalmAccentColor(bitmap: Bitmap): Color {
         )
     } catch (_: Exception) {
         DefaultAccent
+    }
+}
+
+private fun generateQrBitmap(content: String, sizePx: Int): ImageBitmap? {
+    if (content.isBlank()) return null
+    return try {
+        val hints = mapOf(
+            EncodeHintType.ERROR_CORRECTION to ErrorCorrectionLevel.M,
+            EncodeHintType.MARGIN to 1,
+        )
+        val matrix = QRCodeWriter().encode(content, BarcodeFormat.QR_CODE, sizePx, sizePx, hints)
+        val w = matrix.width
+        val h = matrix.height
+        val pixels = IntArray(w * h)
+        for (y in 0 until h) {
+            val row = y * w
+            for (x in 0 until w) {
+                pixels[row + x] = if (matrix.get(x, y)) AndroidColor.BLACK else AndroidColor.WHITE
+            }
+        }
+        Bitmap.createBitmap(w, h, Bitmap.Config.ARGB_8888).apply {
+            setPixels(pixels, 0, w, 0, 0, w, h)
+        }.asImageBitmap()
+    } catch (_: Exception) {
+        null
     }
 }
 

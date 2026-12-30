@@ -25,6 +25,13 @@ class SendspinCryptoAndPairingTest {
     }
 
     @Test
+    fun pairingTokenVersion1MatchesSpecReferenceVector() {
+        val code24 = ByteArray(24) { (0xE0 + it).toByte() }
+        val expected = "SP:14DQ6FY7E4XTOP9HJ5LV6Z3PO57YPD4XT6T97N5Y"
+        assertEquals(expected, PairingToken.encodeVersion1(code24))
+    }
+
+    @Test
     fun noiseKKpsk2HandshakeAndRehandshakeRoundTrip() {
         val (serverPriv, serverPub) = CryptoPrimitives.generateX25519KeyPair()
         val (clientPriv, clientPub) = CryptoPrimitives.generateX25519KeyPair()

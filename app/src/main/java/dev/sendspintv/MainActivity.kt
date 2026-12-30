@@ -35,6 +35,7 @@ class MainActivity : ComponentActivity() {
 
     private var showAppLauncher by mutableStateOf(false)
     private var showSetup by mutableStateOf(false)
+    private var screenBlackout by mutableStateOf(false)
     private var lastInteractionAtMs by mutableLongStateOf(System.currentTimeMillis())
     private var centerKeyDownTimeMs = 0L
 
@@ -86,6 +87,7 @@ class MainActivity : ComponentActivity() {
                 state = uiState,
                 showAppLauncher = showAppLauncher,
                 showSetup = showSetup,
+                screenBlackout = screenBlackout,
                 lastInteractionAtMs = lastInteractionAtMs,
                 onLaunchApp = { app ->
                     showAppLauncher = false
@@ -129,12 +131,14 @@ class MainActivity : ComponentActivity() {
         // When SendspinService brings MainActivity back for playback, return cleanly to Now Playing
         showAppLauncher = false
         showSetup = false
+        screenBlackout = false
         lastInteractionAtMs = System.currentTimeMillis()
     }
 
     override fun onResume() {
         super.onResume()
         configureImmersiveFullscreen()
+        screenBlackout = false
         lastInteractionAtMs = System.currentTimeMillis()
         boundService?.onActivityForegrounded()
     }
@@ -165,7 +169,25 @@ class MainActivity : ComponentActivity() {
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
         lastInteractionAtMs = System.currentTimeMillis()
+        if (screenBlackout) {
+            if (event.repeatCount == 0) {
+                screenBlackout = false
+            }
+            return true
+        }
         val state = boundService?.uiState?.value ?: return super.onKeyDown(keyCode, event)
+
+        if (!showSetup && !showAppLauncher &&
+            !state.outChannelHeld &&
+            state.pairingOverlay == PairingOverlayState.Hidden &&
+            keyCode == KeyEvent.KEYCODE_DPAD_DOWN &&
+            event.repeatCount == 0 &&
+            state.metadata != null
+        ) {
+            // Night-mode screen-off listening: pure black display while audio continues
+            screenBlackout = true
+            return true
+        }
 
         if (keyCode == KeyEvent.KEYCODE_MENU ||
             keyCode == KeyEvent.KEYCODE_SETTINGS ||

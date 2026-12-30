@@ -129,6 +129,14 @@ class SendspinClientManager(
         synchronized(sessionLock) {
             admittedSession?.onAudioRouteChanged(routeKey)
         }
+        _uiState.update { current ->
+            current.copy(
+                diagnostics = current.diagnostics.copy(
+                    audioRoute = routeKey,
+                    outputDelayMs = config.getOutputDelayMs(routeKey),
+                )
+            )
+        }
     }
 
     fun openPairingWindow() {
@@ -647,6 +655,13 @@ class SendspinClientManager(
         }
     }
 
+    override fun onDiagnosticsUpdated(session: SendspinSession, diagnostics: DiagnosticsSnapshot) {
+        synchronized(sessionLock) {
+            if (admittedSession !== session) return
+        }
+        _uiState.update { it.copy(diagnostics = diagnostics) }
+    }
+
     private fun registerNetworkCallback() {
         val cm = connectivityManager ?: return
         if (networkCallback != null) return
@@ -757,19 +772,26 @@ class SendspinClientManager(
         }
     }
 
-    private fun buildInitialUiState(): SendspinUiState = SendspinUiState(
-        clientName = config.clientName,
-        connectionMode = config.connectionMode,
-        listenPort = config.listenPort,
-        manualServerUrl = config.manualServerUrl,
-        unpairedAccessEnabled = config.unpairedAccessEnabled,
-        blurredBackdropEnabled = config.blurredBackdropEnabled,
-        showTimeRemaining = config.showTimeRemaining,
-        pairedServerCount = config.getPairingRecords().size,
-        pairingToken = config.pairingToken,
-        connection = ConnectionUiState.WaitingForServer(resolveLocalIpv4(), config.listenPort),
-        serverTimeProvider = stableServerTimeProvider,
-    )
+    private fun buildInitialUiState(): SendspinUiState {
+        val route = routeKeyProvider()
+        return SendspinUiState(
+            clientName = config.clientName,
+            connectionMode = config.connectionMode,
+            listenPort = config.listenPort,
+            manualServerUrl = config.manualServerUrl,
+            unpairedAccessEnabled = config.unpairedAccessEnabled,
+            blurredBackdropEnabled = config.blurredBackdropEnabled,
+            showTimeRemaining = config.showTimeRemaining,
+            pairedServerCount = config.getPairingRecords().size,
+            pairingToken = config.pairingToken,
+            connection = ConnectionUiState.WaitingForServer(resolveLocalIpv4(), config.listenPort),
+            diagnostics = DiagnosticsSnapshot(
+                audioRoute = route,
+                outputDelayMs = config.getOutputDelayMs(route),
+            ),
+            serverTimeProvider = stableServerTimeProvider,
+        )
+    }
 
     private fun acquireMulticastLock() {
         try {
