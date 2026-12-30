@@ -1296,8 +1296,8 @@ class SendspinSession(
                         add(buildJsonObject {
                             put("source", "album")
                             put("format", "jpeg")
-                            put("width", 800)
-                            put("height", 800)
+                            put("width", 1024)
+                            put("height", 1024)
                         })
                     })
                 })

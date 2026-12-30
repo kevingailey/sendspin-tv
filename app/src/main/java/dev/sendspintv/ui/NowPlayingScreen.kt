@@ -248,13 +248,13 @@ private fun NowPlayingContent(
     modifier: Modifier = Modifier,
 ) {
     Row(
-        modifier = modifier.padding(horizontal = 72.dp, vertical = 56.dp),
+        modifier = modifier.padding(horizontal = 40.dp, vertical = 24.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left: Large square album art (isolated from time-ticker recompositions)
+        // Left: Near-fullscreen square album art (isolated from time-ticker recompositions)
         Box(
             modifier = Modifier
-                .fillMaxHeight(0.76f)
+                .fillMaxHeight(0.96f)
                 .aspectRatio(1f),
             contentAlignment = Alignment.Center,
         ) {
@@ -287,7 +287,7 @@ private fun NowPlayingContent(
             }
         }
 
-        Spacer(modifier = Modifier.width(64.dp))
+        Spacer(modifier = Modifier.width(48.dp))
 
         // Right: Title, Artist, Time — pure minimal typography
         Column(
