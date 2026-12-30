@@ -11,6 +11,8 @@ import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.jsonArray
 import kotlinx.serialization.json.jsonObject
 import kotlinx.serialization.json.jsonPrimitive
 import kotlinx.serialization.json.longOrNull
@@ -98,7 +100,7 @@ class OtaUpdater(
     ): OtaUiState = withContext(Dispatchers.IO) {
         try {
             val request = Request.Builder()
-                .url("https://api.github.com/repos/$repoSlug/releases/latest")
+                .url("https://api.github.com/repos/$repoSlug/releases?per_page=10")
                 .header("Accept", "application/vnd.github+json")
                 .header("User-Agent", "SendspinTV/$currentVersion")
                 .build()
@@ -112,16 +114,25 @@ class OtaUpdater(
                 }
                 val bodyStr = response.body?.string()
                     ?: return@withContext OtaUiState.Error("Empty response from GitHub")
-                val root = json.parseToJsonElement(bodyStr).jsonObject
-                val tag = root["tag_name"]?.jsonPrimitive?.content
-                    ?: return@withContext OtaUiState.Error("Release missing tag_name")
-                val assets = root["assets"] as? JsonArray ?: JsonArray(emptyList())
+                val releases = json.parseToJsonElement(bodyStr).jsonArray
 
-                val release = parseReleaseAsset(tag, assets)
-                    ?: return@withContext OtaUiState.Error("No signed APK attached to $tag")
+                // Pick the highest-semver non-draft, non-prerelease release with a signed APK
+                var newestSigned: OtaReleaseInfo? = null
+                for (elem in releases) {
+                    val obj = elem as? JsonObject ?: continue
+                    if (obj["draft"]?.jsonPrimitive?.booleanOrNull == true) continue
+                    if (obj["prerelease"]?.jsonPrimitive?.booleanOrNull == true) continue
+                    val tag = obj["tag_name"]?.jsonPrimitive?.content ?: continue
+                    val assets = obj["assets"] as? JsonArray ?: continue
+                    val candidate = parseReleaseAsset(tag, assets) ?: continue
+                    if (newestSigned == null || OtaVersionComparator.isNewer(candidate.versionName, newestSigned.versionName)) {
+                        newestSigned = candidate
+                    }
+                }
 
-                if (OtaVersionComparator.isNewer(release.versionName, currentVersion)) {
-                    OtaUiState.UpdateAvailable(release)
+                val best = newestSigned ?: return@withContext OtaUiState.UpToDate(currentVersion)
+                if (OtaVersionComparator.isNewer(best.versionName, currentVersion)) {
+                    OtaUiState.UpdateAvailable(best)
                 } else {
                     OtaUiState.UpToDate(currentVersion)
                 }
