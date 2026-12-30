@@ -1,5 +1,9 @@
 package dev.sendspintv.crypto
 
+import org.bouncycastle.crypto.modes.ChaCha20Poly1305
+import org.bouncycastle.crypto.params.AEADParameters
+import org.bouncycastle.crypto.params.KeyParameter
+
 /**
  * Sendspin Noise Protocol implementation for `Noise_KKpsk2_25519_ChaChaPoly_SHA256`.
  *
@@ -56,36 +60,54 @@ private fun noiseHkdf(chainingKey: ByteArray, ikm: ByteArray, outputs: Int): Lis
 
 class NoiseCipherState(private var key: ByteArray?) {
     private var nonce: Long = 0L
+    private val nonceBuf = ByteArray(12)
+    private val cipher = ChaCha20Poly1305()
+    private var keyParam: KeyParameter? = key?.let { KeyParameter(it) }
 
-    private fun nextNonceLe12(): ByteArray {
+    private fun fillNextNonceLe12() {
         if (nonce == -1L) throw NoiseProtocolException("Noise nonce counter exhausted")
         val n = nonce++
-        val out = ByteArray(12)
-        for (i in 0 until 8) {
-            out[4 + i] = ((n ushr (8 * i)) and 0xFF).toByte()
-        }
-        return out
+        nonceBuf[4] = (n and 0xFF).toByte()
+        nonceBuf[5] = ((n ushr 8) and 0xFF).toByte()
+        nonceBuf[6] = ((n ushr 16) and 0xFF).toByte()
+        nonceBuf[7] = ((n ushr 24) and 0xFF).toByte()
+        nonceBuf[8] = ((n ushr 32) and 0xFF).toByte()
+        nonceBuf[9] = ((n ushr 40) and 0xFF).toByte()
+        nonceBuf[10] = ((n ushr 48) and 0xFF).toByte()
+        nonceBuf[11] = ((n ushr 56) and 0xFF).toByte()
     }
 
     @Synchronized
     fun encryptWithAd(ad: ByteArray, plaintext: ByteArray): ByteArray {
-        val k = key ?: return plaintext.copyOf()
+        val kp = keyParam ?: return plaintext.copyOf()
         if (plaintext.size + SendspinCryptoConstants.AEAD_TAG_BYTES > SendspinCryptoConstants.MAX_NOISE_MESSAGE_BYTES) {
             throw NoiseProtocolException("Noise plaintext exceeds maximum message size")
         }
-        return CryptoPrimitives.chacha20Poly1305Seal(k, nextNonceLe12(), ad, plaintext)
+        fillNextNonceLe12()
+        cipher.init(true, AEADParameters(kp, 128, nonceBuf, ad))
+        val out = ByteArray(cipher.getOutputSize(plaintext.size))
+        val len = cipher.processBytes(plaintext, 0, plaintext.size, out, 0)
+        val finalLen = cipher.doFinal(out, len)
+        return if (len + finalLen == out.size) out else out.copyOf(len + finalLen)
     }
 
     @Synchronized
     fun decryptWithAd(ad: ByteArray, ciphertext: ByteArray): ByteArray {
-        val k = key ?: return ciphertext.copyOf()
+        val kp = keyParam ?: return ciphertext.copyOf()
         if (ciphertext.size > SendspinCryptoConstants.MAX_NOISE_MESSAGE_BYTES) {
             throw NoiseProtocolException("Noise ciphertext exceeds maximum message size")
         }
-        val n = nextNonceLe12()
+        if (ciphertext.size < SendspinCryptoConstants.AEAD_TAG_BYTES) {
+            throw NoiseProtocolException("Noise ciphertext shorter than AEAD tag")
+        }
+        fillNextNonceLe12()
         return try {
-            CryptoPrimitives.chacha20Poly1305Open(k, n, ad, ciphertext)
-        } catch (e: AeadException) {
+            cipher.init(false, AEADParameters(kp, 128, nonceBuf, ad))
+            val out = ByteArray(cipher.getOutputSize(ciphertext.size))
+            val len = cipher.processBytes(ciphertext, 0, ciphertext.size, out, 0)
+            val finalLen = cipher.doFinal(out, len)
+            if (len + finalLen == out.size) out else out.copyOf(len + finalLen)
+        } catch (e: Exception) {
             throw NoiseProtocolException("Noise AEAD decryption failed", e)
         }
     }
@@ -94,6 +116,8 @@ class NoiseCipherState(private var key: ByteArray?) {
     fun destroy() {
         key?.fill(0)
         key = null
+        keyParam = null
+        nonceBuf.fill(0)
     }
 }
 

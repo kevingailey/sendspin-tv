@@ -303,6 +303,20 @@ class SendspinSession(
                 return
             }
 
+            // Fast path for unfragmented audio chunks (eliminates intermediate copy in FragmentReassembler)
+            if (!reassembler.isInFlight &&
+                plaintext.isNotEmpty() &&
+                (plaintext[0].toInt() and 0xFF) == SendspinBinaryTypes.AUDIO_CHUNK
+            ) {
+                try {
+                    val rawChunk = BinaryPayloadParser.parseAudioChunkDirect(plaintext, offset = 1, arrivalClientUs = arrivalClientUs)
+                    dispatchAudioChunkLocked(rawChunk)
+                } catch (e: ProtocolViolationException) {
+                    closeInternal("Protocol violation: ${e.message}")
+                }
+                return
+            }
+
             val assembled = try {
                 reassembler.feed(plaintext)
             } catch (e: ProtocolViolationException) {
@@ -1503,6 +1517,10 @@ class SendspinSession(
 
     private fun handleBinaryAudioChunk(payloadWithoutType: ByteArray, arrivalClientUs: Long) {
         val rawChunk = BinaryPayloadParser.parseAudioChunk(payloadWithoutType, arrivalClientUs)
+        dispatchAudioChunkLocked(rawChunk)
+    }
+
+    private fun dispatchAudioChunkLocked(rawChunk: AudioChunk) {
         if (!playerStreamActive || ROLE_PLAYER !in activeRoles || "playback" !in currentActivities) return
         if (!clientAvailable) return
 

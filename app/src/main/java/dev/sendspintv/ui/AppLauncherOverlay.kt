@@ -59,6 +59,13 @@ data class LaunchableApp(
     val launchIntent: Intent,
 )
 
+private object AppLauncherCache {
+    @Volatile
+    var cachedSignature: Set<String>? = null
+    @Volatile
+    var cachedApps: List<LaunchableApp>? = null
+}
+
 /**
  * On-demand D-Pad app launcher & settings shortcut opened by pressing Back.
  * Keeps the main Now Playing screen completely uncluttered.
@@ -70,13 +77,13 @@ fun AppLauncherOverlay(
     onOpenAndroidSettings: () -> Unit,
 ) {
     val context = LocalContext.current
-    var apps by remember { mutableStateOf<List<LaunchableApp>?>(null) }
+    var apps by remember { mutableStateOf(AppLauncherCache.cachedApps) }
     val settingsFocus = remember { FocusRequester() }
     val firstAppFocus = remember { FocusRequester() }
 
     LaunchedEffect(Unit) {
         val loaded = withContext(Dispatchers.IO) {
-            loadInstalledApps(context)
+            loadInstalledAppsCached(context)
         }
         apps = loaded
     }
@@ -276,6 +283,27 @@ private fun AppTile(
             textAlign = TextAlign.Center,
         )
     }
+}
+
+private fun loadInstalledAppsCached(context: Context): List<LaunchableApp> {
+    val pm = context.packageManager
+    val selfPackage = context.packageName
+    val currentPackages = LinkedHashSet<String>()
+    for (category in arrayOf(Intent.CATEGORY_LEANBACK_LAUNCHER, Intent.CATEGORY_LAUNCHER)) {
+        val query = Intent(Intent.ACTION_MAIN).addCategory(category)
+        for (info in pm.queryIntentActivities(query, PackageManager.MATCH_ALL)) {
+            val pkg = info.activityInfo?.packageName ?: continue
+            if (pkg != selfPackage) currentPackages.add(pkg)
+        }
+    }
+    val existing = AppLauncherCache.cachedApps
+    if (existing != null && AppLauncherCache.cachedSignature == currentPackages) {
+        return existing
+    }
+    val fresh = loadInstalledApps(context)
+    AppLauncherCache.cachedSignature = currentPackages
+    AppLauncherCache.cachedApps = fresh
+    return fresh
 }
 
 private fun loadInstalledApps(context: Context): List<LaunchableApp> {

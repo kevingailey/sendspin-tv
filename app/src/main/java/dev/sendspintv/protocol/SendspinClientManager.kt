@@ -63,11 +63,13 @@ class SendspinClientManager(
     private val connectivityManager =
         context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
     private val flacSupported: Boolean = FlacChunkDecoder.isAvailable()
+    private val stableServerTimeProvider: () -> Long? = ::currentServerTimeUs
 
     private val _uiState = MutableStateFlow(buildInitialUiState())
     val uiState: StateFlow<SendspinUiState> = _uiState.asStateFlow()
 
     private val sessionLock = Any()
+    @Volatile
     private var admittedSession: SendspinSession? = null
     private val provisionalSessions = ConcurrentHashMap<JavaWs, SendspinSession>()
 
@@ -557,6 +559,13 @@ class SendspinClientManager(
         else -> 0
     }
 
+    private fun currentServerTimeUs(): Long? {
+        val session = admittedSession ?: return null
+        return if (session.timeFilter.isReady) {
+            session.timeFilter.computeServerTime(System.nanoTime() / 1_000L)
+        } else null
+    }
+
     override fun onSessionStateUpdated(session: SendspinSession) {
         synchronized(sessionLock) {
             if (admittedSession !== session) return
@@ -571,11 +580,6 @@ class SendspinClientManager(
                     groupName = session.groupName,
                     isPlaying = session.isPlaying,
                 ),
-                serverTimeProvider = {
-                    if (session.timeFilter.isReady) {
-                        session.timeFilter.computeServerTime(System.nanoTime() / 1_000L)
-                    } else null
-                },
             )
         }
     }
@@ -733,7 +737,6 @@ class SendspinClientManager(
                 isPlaying = false,
                 pairingOverlay = PairingOverlayState.Hidden,
                 outChannelHeld = false,
-                serverTimeProvider = { null },
             )
         }
     }
@@ -747,6 +750,7 @@ class SendspinClientManager(
         pairedServerCount = config.getPairingRecords().size,
         pairingToken = config.pairingToken,
         connection = ConnectionUiState.WaitingForServer(resolveLocalIpv4(), config.listenPort),
+        serverTimeProvider = stableServerTimeProvider,
     )
 
     private fun acquireMulticastLock() {

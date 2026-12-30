@@ -39,6 +39,9 @@ class FragmentReassembler(
     private var inFlightOrigType: Int? = null
     private var buffer: ByteArrayOutputStream? = null
 
+    val isInFlight: Boolean
+        get() = inFlightOrigType != null
+
     fun reset() {
         inFlightOrigType = null
         buffer = null
@@ -174,14 +177,30 @@ object BinaryPayloadParser {
      * Parses a binary audio chunk payload (after byte 0 type=4 was stripped).
      * Total original message >= 13 bytes -> payloadWithoutType >= 12 bytes.
      */
-    fun parseAudioChunk(payloadWithoutType: ByteArray, arrivalClientUs: Long): AudioChunk {
-        if (payloadWithoutType.size < 12) {
+    fun parseAudioChunk(payloadWithoutType: ByteArray, arrivalClientUs: Long): AudioChunk =
+        parseAudioChunkDirect(payloadWithoutType, offset = 0, arrivalClientUs = arrivalClientUs)
+
+    /**
+     * Zero-ByteBuffer, single-copy audio chunk parser reading the 12-byte big-endian header
+     * directly from [buffer] starting at [offset] (use offset = 1 for unfragmented plaintext).
+     */
+    fun parseAudioChunkDirect(buffer: ByteArray, offset: Int, arrivalClientUs: Long): AudioChunk {
+        if (buffer.size - offset < 12) {
             throw ProtocolViolationException("Audio chunk shorter than 13 bytes")
         }
-        val bb = ByteBuffer.wrap(payloadWithoutType, 0, 12).order(ByteOrder.BIG_ENDIAN)
-        val timestampUs = bb.long
-        val sendAheadUs = bb.int.toLong() and 0xFFFFFFFFL
-        val audioBytes = payloadWithoutType.copyOfRange(12, payloadWithoutType.size)
+        val timestampUs = ((buffer[offset].toLong() and 0xFFL) shl 56) or
+            ((buffer[offset + 1].toLong() and 0xFFL) shl 48) or
+            ((buffer[offset + 2].toLong() and 0xFFL) shl 40) or
+            ((buffer[offset + 3].toLong() and 0xFFL) shl 32) or
+            ((buffer[offset + 4].toLong() and 0xFFL) shl 24) or
+            ((buffer[offset + 5].toLong() and 0xFFL) shl 16) or
+            ((buffer[offset + 6].toLong() and 0xFFL) shl 8) or
+            (buffer[offset + 7].toLong() and 0xFFL)
+        val sendAheadUs = ((buffer[offset + 8].toLong() and 0xFFL) shl 24) or
+            ((buffer[offset + 9].toLong() and 0xFFL) shl 16) or
+            ((buffer[offset + 10].toLong() and 0xFFL) shl 8) or
+            (buffer[offset + 11].toLong() and 0xFFL)
+        val audioBytes = buffer.copyOfRange(offset + 12, buffer.size)
         return AudioChunk(
             timestampUs = timestampUs,
             sendAheadUs = sendAheadUs,

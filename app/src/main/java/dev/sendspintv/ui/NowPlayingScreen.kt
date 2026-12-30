@@ -20,7 +20,6 @@ import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
@@ -36,7 +35,6 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.shadow
 import androidx.compose.ui.geometry.Offset
@@ -45,20 +43,21 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
-import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import dev.sendspintv.protocol.ConnectionUiState
 import dev.sendspintv.protocol.PairingOverlayState
 import dev.sendspintv.protocol.SendspinUiState
 import dev.sendspintv.protocol.TrackMetadata
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.withContext
 import kotlin.math.cos
-import kotlin.math.roundToInt
 import kotlin.math.sin
 
 private val BackgroundBase = Color(0xFF08090C)
@@ -89,9 +88,17 @@ fun SendspinTvScreen(
     onClearPairings: () -> Unit,
     onOpenAndroidSettings: () -> Unit,
 ) {
-    // Decode artwork & extract a calm ambient tint when artwork changes
-    val artworkHolder = remember(state.artworkVersion) {
-        decodeArtworkWithAccent(state.artworkBytes)
+    // Decode artwork & extract calm ambient tint off the UI thread on Dispatchers.Default
+    var artworkHolder by remember { mutableStateOf(DecodedArtwork(image = null, accentColor = DefaultAccent)) }
+    LaunchedEffect(state.artworkVersion) {
+        val rawBytes = state.artworkBytes
+        artworkHolder = if (rawBytes == null || rawBytes.isEmpty()) {
+            DecodedArtwork(image = null, accentColor = DefaultAccent)
+        } else {
+            withContext(Dispatchers.Default) {
+                decodeArtworkWithAccent(rawBytes)
+            }
+        }
     }
 
     val metadata = state.metadata
@@ -133,16 +140,17 @@ fun SendspinTvScreen(
         label = "ambientAccent",
     )
 
-    // Gentle OLED burn-in protection: slow sub-noticeable orbital drift (±4 px over ~12 min)
+    // Gentle OLED burn-in protection: GPU render-thread shift (±4 px), paused while idle-dimmed
     var burnInPhase by remember { mutableFloatStateOf(0f) }
-    LaunchedEffect(Unit) {
+    LaunchedEffect(isIdleDimmed) {
+        if (isIdleDimmed) return@LaunchedEffect
         while (true) {
             delay(15_000L)
             burnInPhase += 0.13f
         }
     }
-    val shiftX = (cos(burnInPhase.toDouble()) * 4.0).roundToInt()
-    val shiftY = (sin(burnInPhase.toDouble()) * 3.0).roundToInt()
+    val shiftX = (cos(burnInPhase.toDouble()) * 4.0).toFloat()
+    val shiftY = (sin(burnInPhase.toDouble()) * 3.0).toFloat()
 
     Box(
         modifier = Modifier
@@ -180,7 +188,10 @@ fun SendspinTvScreen(
                     serverTimeProvider = state.serverTimeProvider,
                     modifier = Modifier
                         .fillMaxSize()
-                        .offset { IntOffset(shiftX, shiftY) },
+                        .graphicsLayer {
+                            translationX = shiftX
+                            translationY = shiftY
+                        },
                 )
             } else if (idleVisibility > 0.001f) {
                 IdleScreen(
@@ -188,8 +199,11 @@ fun SendspinTvScreen(
                     connection = state.connection,
                     modifier = Modifier
                         .fillMaxSize()
-                        .alpha(idleVisibility)
-                        .offset { IntOffset(shiftX, shiftY) },
+                        .graphicsLayer {
+                            alpha = idleVisibility
+                            translationX = shiftX
+                            translationY = shiftY
+                        },
                 )
             }
 
@@ -233,30 +247,11 @@ private fun NowPlayingContent(
     serverTimeProvider: () -> Long?,
     modifier: Modifier = Modifier,
 ) {
-    // Live extrapolated progress ticker (updates 4x/sec using Sendspin synchronized server clock)
-    var currentProgressMs by remember(metadata) {
-        mutableLongStateOf(metadata.progress?.trackProgressMs ?: 0L)
-    }
-    LaunchedEffect(metadata) {
-        while (true) {
-            val serverNow = serverTimeProvider()
-            val computed = if (serverNow != null) {
-                metadata.computeProgressMs(serverNow)
-            } else {
-                metadata.progress?.trackProgressMs
-            }
-            if (computed != null) {
-                currentProgressMs = computed
-            }
-            delay(250L)
-        }
-    }
-
     Row(
         modifier = modifier.padding(horizontal = 72.dp, vertical = 56.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
-        // Left: Large square album art
+        // Left: Large square album art (isolated from time-ticker recompositions)
         Box(
             modifier = Modifier
                 .fillMaxHeight(0.76f)
@@ -324,65 +319,108 @@ private fun NowPlayingContent(
                 )
             }
 
-            val progress = metadata.progress
-            if (progress != null) {
+            if (metadata.progress != null) {
                 Spacer(modifier = Modifier.height(40.dp))
-
-                val durationMs = progress.trackDurationMs
-                if (durationMs > 0L) {
-                    val fraction = (currentProgressMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
-                    Box(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .height(4.dp)
-                            .clip(RoundedCornerShape(2.dp))
-                            .background(Color.White.copy(alpha = 0.14f)),
-                    ) {
-                        Box(
-                            modifier = Modifier
-                                .fillMaxHeight()
-                                .fillMaxWidth(fraction)
-                                .clip(RoundedCornerShape(2.dp))
-                                .background(Color(0xFFEAF0FC).copy(alpha = 0.90f)),
-                        )
-                    }
-                    Spacer(modifier = Modifier.height(14.dp))
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                    ) {
-                        Text(
-                            text = formatDuration(currentProgressMs),
-                            style = TextStyle(
-                                color = TextTime,
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Medium,
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
-                        Text(
-                            text = formatDuration(durationMs),
-                            style = TextStyle(
-                                color = TextSecondary.copy(alpha = 0.8f),
-                                fontSize = 20.sp,
-                                fontWeight = FontWeight.Normal,
-                                fontFeatureSettings = "tnum",
-                            ),
-                        )
-                    }
-                } else {
-                    Text(
-                        text = formatDuration(currentProgressMs),
-                        style = TextStyle(
-                            color = TextTime,
-                            fontSize = 20.sp,
-                            fontWeight = FontWeight.Medium,
-                            fontFeatureSettings = "tnum",
-                        ),
-                    )
-                }
+                PlaybackTimeSection(
+                    metadata = metadata,
+                    serverTimeProvider = serverTimeProvider,
+                )
             }
         }
+    }
+}
+
+/**
+ * Isolated progress & time composable so ticking only recomposes this tiny subtree
+ * instead of recomposing album art, crossfade, title, and artist.
+ */
+@Composable
+private fun PlaybackTimeSection(
+    metadata: TrackMetadata,
+    serverTimeProvider: () -> Long?,
+) {
+    val progress = metadata.progress ?: return
+    val durationMs = progress.trackDurationMs
+    val formattedDuration = remember(durationMs / 1_000L) { formatDuration(durationMs) }
+
+    var currentProgressMs by remember(metadata) {
+        mutableLongStateOf(progress.trackProgressMs)
+    }
+
+    LaunchedEffect(metadata) {
+        fun computeNow(): Long {
+            val serverNow = serverTimeProvider()
+            return if (serverNow != null) {
+                metadata.computeProgressMs(serverNow) ?: progress.trackProgressMs
+            } else {
+                progress.trackProgressMs
+            }
+        }
+
+        currentProgressMs = computeNow()
+        // When paused (playback_speed == 0), suspend without polling
+        if (progress.playbackSpeed == 0) return@LaunchedEffect
+
+        while (true) {
+            delay(250L)
+            currentProgressMs = computeNow()
+        }
+    }
+
+    val elapsedSecond = currentProgressMs / 1_000L
+    val formattedElapsed = remember(elapsedSecond) { formatDuration(elapsedSecond * 1_000L) }
+
+    if (durationMs > 0L) {
+        val fraction = (currentProgressMs.toFloat() / durationMs.toFloat()).coerceIn(0f, 1f)
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(4.dp)
+                .clip(RoundedCornerShape(2.dp))
+                .background(Color.White.copy(alpha = 0.14f)),
+        ) {
+            Box(
+                modifier = Modifier
+                    .fillMaxHeight()
+                    .fillMaxWidth(fraction)
+                    .clip(RoundedCornerShape(2.dp))
+                    .background(Color(0xFFEAF0FC).copy(alpha = 0.90f)),
+            )
+        }
+        Spacer(modifier = Modifier.height(14.dp))
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.SpaceBetween,
+        ) {
+            Text(
+                text = formattedElapsed,
+                style = TextStyle(
+                    color = TextTime,
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Medium,
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+            Text(
+                text = formattedDuration,
+                style = TextStyle(
+                    color = TextSecondary.copy(alpha = 0.8f),
+                    fontSize = 20.sp,
+                    fontWeight = FontWeight.Normal,
+                    fontFeatureSettings = "tnum",
+                ),
+            )
+        }
+    } else {
+        Text(
+            text = formattedElapsed,
+            style = TextStyle(
+                color = TextTime,
+                fontSize = 20.sp,
+                fontWeight = FontWeight.Medium,
+                fontFeatureSettings = "tnum",
+            ),
+        )
     }
 }
 
@@ -575,25 +613,25 @@ private fun decodeArtworkWithAccent(bytes: ByteArray?): DecodedArtwork {
 private fun extractCalmAccentColor(bitmap: Bitmap): Color {
     return try {
         val sample = Bitmap.createScaledBitmap(bitmap, 16, 16, true)
+        val pixels = IntArray(256)
+        sample.getPixels(pixels, 0, 16, 0, 0, 16, 16)
+        if (sample !== bitmap) sample.recycle()
+
         var rSum = 0L
         var gSum = 0L
         var bSum = 0L
         var count = 0L
-        for (y in 0 until sample.height) {
-            for (x in 0 until sample.width) {
-                val px = sample.getPixel(x, y)
-                val r = (px shr 16) and 0xFF
-                val g = (px shr 8) and 0xFF
-                val b = px and 0xFF
-                // Skip near-black padding bars (spec pads non-square artwork with black)
-                if (r + g + b < 36) continue
-                rSum += r
-                gSum += g
-                bSum += b
-                count++
-            }
+        for (px in pixels) {
+            val r = (px shr 16) and 0xFF
+            val g = (px shr 8) and 0xFF
+            val b = px and 0xFF
+            // Skip near-black padding bars (spec pads non-square artwork with black)
+            if (r + g + b < 36) continue
+            rSum += r
+            gSum += g
+            bSum += b
+            count++
         }
-        if (sample !== bitmap) sample.recycle()
         if (count == 0L) DefaultAccent
         else Color(
             red = ((rSum / count) / 255f).coerceIn(0.08f, 0.85f),
@@ -610,9 +648,15 @@ internal fun formatDuration(ms: Long): String {
     val hours = totalSeconds / 3600L
     val minutes = (totalSeconds % 3600L) / 60L
     val seconds = totalSeconds % 60L
-    return if (hours > 0L) {
-        "%d:%02d:%02d".format(hours, minutes, seconds)
+    val sb = StringBuilder(8)
+    if (hours > 0L) {
+        sb.append(hours).append(':')
+        if (minutes < 10L) sb.append('0')
+        sb.append(minutes).append(':')
     } else {
-        "%d:%02d".format(minutes, seconds)
+        sb.append(minutes).append(':')
     }
+    if (seconds < 10L) sb.append('0')
+    sb.append(seconds)
+    return sb.toString()
 }

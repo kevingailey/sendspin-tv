@@ -5,7 +5,6 @@ import android.media.MediaCodecList
 import android.media.MediaFormat
 import android.util.Log
 import dev.sendspintv.protocol.ProtocolViolationException
-import java.io.ByteArrayOutputStream
 import java.nio.ByteBuffer
 import java.util.Base64
 
@@ -94,7 +93,8 @@ object FlacHeaderValidator {
 
 /**
  * Wraps Android's built-in AOSP FLAC `MediaCodec` decoder to decode whole Sendspin FLAC chunks
- * into 16-bit little-endian interleaved PCM bytes.
+ * into 16-bit little-endian interleaved PCM bytes using a reusable scratch buffer with zero
+ * per-chunk allocations and non-blocking post-frame drain.
  */
 class FlacChunkDecoder(
     private val sampleRate: Int,
@@ -104,6 +104,10 @@ class FlacChunkDecoder(
     private val csd0 = FlacHeaderValidator.toMediaCodecCsd(header42)
     private var codec: MediaCodec? = null
     private val bufferInfo = MediaCodec.BufferInfo()
+
+    /** Reusable scratch output buffer owned by the single audio playback thread. */
+    var pcmScratch: ByteArray = ByteArray(INITIAL_OUT_BUF_BYTES)
+        private set
 
     init {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_FLAC, sampleRate, channels).apply {
@@ -117,13 +121,14 @@ class FlacChunkDecoder(
     }
 
     /**
-     * Decodes a chunk containing one or more complete FLAC frames into raw 16-bit LE PCM bytes.
+     * Decodes a chunk containing one or more complete FLAC frames into [pcmScratch].
+     * Returns the number of valid PCM bytes written starting at index 0.
      */
-    fun decodeChunk(flacBytes: ByteArray, ptsUs: Long): ByteArray {
-        val mc = codec ?: return ByteArray(0)
-        if (flacBytes.isEmpty()) return ByteArray(0)
+    fun decodeChunkIntoScratch(flacBytes: ByteArray, ptsUs: Long): Int {
+        val mc = codec ?: return 0
+        if (flacBytes.isEmpty()) return 0
 
-        val out = ByteArrayOutputStream(flacBytes.size * 3)
+        var outLen = 0
         var inputQueued = false
         var idleAttempts = 0
 
@@ -141,16 +146,19 @@ class FlacChunkDecoder(
                 }
             }
 
-            val outIdx = mc.dequeueOutputBuffer(bufferInfo, if (out.size() == 0) 8_000L else 1_000L)
+            // Use 0L timeout once output has started draining to avoid a 1ms dead stall per chunk
+            val timeoutUs = if (outLen == 0) 8_000L else 0L
+            val outIdx = mc.dequeueOutputBuffer(bufferInfo, timeoutUs)
             when {
                 outIdx >= 0 -> {
                     val outBuf = mc.getOutputBuffer(outIdx)
-                    if (outBuf != null && bufferInfo.size > 0) {
+                    val size = bufferInfo.size
+                    if (outBuf != null && size > 0) {
+                        ensureOutCapacity(outLen + size)
                         outBuf.position(bufferInfo.offset)
-                        outBuf.limit(bufferInfo.offset + bufferInfo.size)
-                        val chunk = ByteArray(bufferInfo.size)
-                        outBuf.get(chunk)
-                        out.write(chunk)
+                        outBuf.limit(bufferInfo.offset + size)
+                        outBuf.get(pcmScratch, outLen, size)
+                        outLen += size
                     }
                     mc.releaseOutputBuffer(outIdx, false)
                     idleAttempts = 0
@@ -160,13 +168,22 @@ class FlacChunkDecoder(
                 }
                 outIdx == MediaCodec.INFO_TRY_AGAIN_LATER -> {
                     if (inputQueued) {
-                        if (out.size() > 0) break
+                        if (outLen > 0) break
                         idleAttempts++
                     }
                 }
             }
         }
-        return out.toByteArray()
+        return outLen
+    }
+
+    private fun ensureOutCapacity(required: Int) {
+        if (pcmScratch.size >= required) return
+        var newCap = pcmScratch.size
+        while (newCap < required) {
+            newCap = newCap shl 1
+        }
+        pcmScratch = pcmScratch.copyOf(newCap)
     }
 
     fun flush() {
@@ -193,6 +210,7 @@ class FlacChunkDecoder(
     companion object {
         private const val TAG = "FlacChunkDecoder"
         private const val MAX_INPUT_SIZE = 256 * 1024
+        private const val INITIAL_OUT_BUF_BYTES = 32 * 1024
 
         fun isAvailable(): Boolean {
             return try {

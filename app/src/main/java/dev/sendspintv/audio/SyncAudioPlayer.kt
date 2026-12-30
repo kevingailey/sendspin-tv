@@ -11,8 +11,7 @@ import dev.sendspintv.protocol.AudioChunk
 import dev.sendspintv.protocol.AudioOutputSink
 import dev.sendspintv.protocol.AudioStreamConfig
 import dev.sendspintv.protocol.SendspinTimeFilter
-import java.nio.ByteBuffer
-import java.nio.ByteOrder
+import java.util.Arrays
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
 import kotlin.math.abs
@@ -24,6 +23,8 @@ import kotlin.math.roundToInt
  * Synchronized 48 kHz / 16-bit stereo PCM & FLAC AudioTrack player implementing Sendspin's
  * timestamp scheduling, DAC clock tracking, smooth perceptual volume ramp, and
  * discrete frame insert/drop soft drift correction (spec: roles/player/v1.md).
+ *
+ * Uses pre-allocated scratch buffers on the audio thread for zero steady-state GC churn.
  */
 class SyncAudioPlayer(
     private val clockUs: () -> Long = { System.nanoTime() / 1_000L },
@@ -63,6 +64,9 @@ class SyncAudioPlayer(
     private var outputHeld = false
 
     @Volatile
+    private var targetGain = 1.0f
+
+    @Volatile
     private var generation = 0L
 
     // Guarded by playbackThread + queueLock reset
@@ -76,10 +80,15 @@ class SyncAudioPlayer(
     private var currentGain = 1.0f
     private var lastReportedRoutedDeviceId = -1
 
-    // Reusable buffers on playback thread
+    // Reusable scratch buffers on playback thread (zero per-chunk allocation)
+    private var pcmScratch = ShortArray(INITIAL_SCRATCH_SAMPLES)
+    private var adjustedScratch = ShortArray(INITIAL_SCRATCH_SAMPLES)
+    private val silenceScratch = ShortArray(SILENCE_SLICE_SAMPLES)
+
     private val audioTimestamp = AudioTimestamp()
     private var lastValidTsNano = 0L
     private var lastValidTsFrame = 0L
+    private var lastTsQueryUs = 0L
 
     override fun onStreamStart(
         config: AudioStreamConfig,
@@ -106,7 +115,6 @@ class SyncAudioPlayer(
         if (!streamActive) return
         queueLock.withLock {
             if (!streamActive) return
-            // Cap queue to prevent unbounded memory growth if thread stalls
             while (chunkQueue.size >= MAX_QUEUED_CHUNKS) {
                 chunkQueue.removeFirst()
             }
@@ -123,7 +131,6 @@ class SyncAudioPlayer(
                 dropIncomingBeforeServerUs = Long.MIN_VALUE
                 queueNotEmpty.signalAll()
             } else {
-                // Keep chunks strictly before fromTimestampUs
                 val kept = ArrayDeque<AudioChunk>(chunkQueue.size)
                 for (c in chunkQueue) {
                     if (c.timestampUs < fromTimestampUs) {
@@ -153,6 +160,7 @@ class SyncAudioPlayer(
     override fun onVolumeChanged(volume: Int, muted: Boolean) {
         this.volume = volume.coerceIn(0, 100)
         this.muted = muted
+        recomputeTargetGain()
     }
 
     override fun onOutputDelayChanged(outputDelayMs: Int) {
@@ -161,6 +169,15 @@ class SyncAudioPlayer(
 
     override fun onOutputHoldChanged(held: Boolean) {
         this.outputHeld = held
+        recomputeTargetGain()
+    }
+
+    private fun recomputeTargetGain() {
+        targetGain = if (muted || outputHeld) {
+            0.0f
+        } else {
+            (volume / 100.0).pow(1.5).toFloat().coerceIn(0f, 1f)
+        }
     }
 
     fun release() {
@@ -216,7 +233,6 @@ class SyncAudioPlayer(
                 localGen = currentGen
                 resetHardwareTrack(keepAllocated = active)
                 if (!active) continue
-                // Re-fetch next chunk immediately on the new generation
                 continue
             }
 
@@ -235,17 +251,32 @@ class SyncAudioPlayer(
     private fun processChunk(chunk: AudioChunk, expectedGen: Long) {
         val filter = activeTimeFilter ?: return
         val chunkFormat = chunk.format
-        val pcmBytes = if (chunkFormat != null && chunkFormat.codec == "flac") {
-            decodeFlacChunk(chunk, chunkFormat) ?: return
+
+        val pcmBytes: ByteArray
+        val pcmByteLen: Int
+        if (chunkFormat != null && chunkFormat.codec == "flac") {
+            val decoder = ensureFlacDecoder(chunkFormat) ?: return
+            val len = try {
+                decoder.decodeChunkIntoScratch(chunk.data, chunk.timestampUs)
+            } catch (e: Exception) {
+                Log.w(TAG, "FLAC chunk decode error: ${e.message}")
+                return
+            }
+            if (len <= 0) return
+            pcmBytes = decoder.pcmScratch
+            pcmByteLen = len
         } else {
-            chunk.data
+            pcmBytes = chunk.data
+            pcmByteLen = chunk.data.size
         }
 
-        val bytesPerFrame = channels * 2 // 16-bit PCM
-        if (pcmBytes.size < bytesPerFrame || pcmBytes.size % bytesPerFrame != 0) return
+        val ch = channels
+        val sr = sampleRate
+        val bytesPerFrame = ch * 2 // 16-bit PCM
+        if (pcmByteLen < bytesPerFrame || pcmByteLen % bytesPerFrame != 0) return
 
-        val totalFrames = pcmBytes.size / bytesPerFrame
-        val chunkDurationUs = totalFrames * 1_000_000L / sampleRate
+        val totalFrames = pcmByteLen / bytesPerFrame
+        val chunkDurationUs = totalFrames * 1_000_000L / sr
 
         // Handle partial stream/clear overlap with already-submitted hardware audio
         var trimStartFrames = 0
@@ -257,13 +288,13 @@ class SyncAudioPlayer(
             }
             if (chunk.timestampUs < dropBefore) {
                 val overlapUs = dropBefore - chunk.timestampUs
-                trimStartFrames = ((overlapUs * sampleRate) / 1_000_000L).toInt().coerceIn(0, totalFrames)
+                trimStartFrames = ((overlapUs * sr) / 1_000_000L).toInt().coerceIn(0, totalFrames)
             }
             dropIncomingBeforeServerUs = Long.MIN_VALUE
         }
         if (trimStartFrames >= totalFrames) return
 
-        val effectiveServerTsUs = chunk.timestampUs + (trimStartFrames * 1_000_000L / sampleRate)
+        val effectiveServerTsUs = chunk.timestampUs + (trimStartFrames * 1_000_000L / sr)
         val targetClientUs = filter.computeClientTime(effectiveServerTsUs) - (outputDelayMs * 1_000L)
 
         // Wait until we are within pre-fill window before writing startup audio
@@ -285,94 +316,99 @@ class SyncAudioPlayer(
         val track = ensureAudioTrack() ?: return
         val nowUs = clockUs()
 
-        val pcmShorts = decodeLittleEndianShorts(
+        val availableFrames = totalFrames - trimStartFrames
+        val availableSamples = availableFrames * ch
+        decodeLittleEndianIntoScratch(
             data = pcmBytes,
             byteOffset = trimStartFrames * bytesPerFrame,
-            byteLength = (totalFrames - trimStartFrames) * bytesPerFrame,
+            sampleCount = availableSamples,
         )
-        val availableFrames = pcmShorts.size / channels
 
         if (!streamStartedOnHardware) {
             val leadUs = targetClientUs - nowUs
             if (leadUs < -chunkDurationUs) {
-                // Chunk is completely in the past -> drop to catch up
                 return
             }
             if (leadUs < 0L) {
-                // Partially late -> trim leading prefix in one shot
-                val dropFrames = ((-leadUs) * sampleRate / 1_000_000L).toInt()
+                val dropFrames = ((-leadUs) * sr / 1_000_000L).toInt()
                 if (dropFrames >= availableFrames) return
-                val trimmed = pcmShorts.copyOfRange(dropFrames * channels, pcmShorts.size)
-                startTrackAndWrite(track, trimmed, effectiveServerTsUs + (dropFrames * 1_000_000L / sampleRate))
+                val startSample = dropFrames * ch
+                startTrackAndWrite(
+                    track = track,
+                    samples = pcmScratch,
+                    sampleOffset = startSample,
+                    sampleCount = availableSamples - startSample,
+                    startServerTsUs = effectiveServerTsUs + (dropFrames * 1_000_000L / sr),
+                )
                 return
             }
             if (leadUs > 500L) {
-                // Slightly early -> prepend exact silence frames so sample 0 lands on targetClientUs
-                val silenceFrames = (leadUs * sampleRate / 1_000_000L).toInt().coerceAtMost(sampleRate / 2)
+                val silenceFrames = (leadUs * sr / 1_000_000L).toInt().coerceAtMost(sr / 2)
                 if (silenceFrames > 0) {
-                    val silence = ShortArray(silenceFrames * channels)
                     track.play()
                     reportRoutedDeviceIfChanged(track)
-                    writeFrames(track, silence)
+                    writeSilenceFrames(track, silenceFrames)
                     streamStartedOnHardware = true
-                    writeAdjustedFrames(track, pcmShorts, correctionFrames = 0)
+                    writeAdjustedFrames(track, pcmScratch, 0, availableSamples, correctionFrames = 0)
                     lastSubmittedEndServerUs = chunk.timestampUs + chunkDurationUs
                     return
                 }
             }
-            startTrackAndWrite(track, pcmShorts, effectiveServerTsUs)
+            startTrackAndWrite(track, pcmScratch, 0, availableSamples, effectiveServerTsUs)
             lastSubmittedEndServerUs = chunk.timestampUs + chunkDurationUs
             return
         }
 
         // Steady-state sync error calculation
         val predictedPlayTimeUs = estimateNextWritePlayTimeUs(track, nowUs)
-        val errorUs = predictedPlayTimeUs - targetClientUs // >0 means late (drop), <0 means early (insert)
+        val errorUs = predictedPlayTimeUs - targetClientUs
 
         when {
             abs(errorUs) > HARD_SNAP_THRESHOLD_US -> {
                 if (errorUs > 0L) {
-                    // Running far behind -> drop leading frames or entire chunk
-                    val dropFrames = (errorUs * sampleRate / 1_000_000L).toInt()
+                    val dropFrames = (errorUs * sr / 1_000_000L).toInt()
                     if (dropFrames >= availableFrames) return
-                    val trimmed = pcmShorts.copyOfRange(dropFrames * channels, pcmShorts.size)
-                    writeAdjustedFrames(track, trimmed, correctionFrames = 0)
+                    val startSample = dropFrames * ch
+                    writeAdjustedFrames(track, pcmScratch, startSample, availableSamples - startSample, correctionFrames = 0)
                 } else {
-                    // Running far ahead -> insert exact silence gap
-                    val silenceFrames = ((-errorUs) * sampleRate / 1_000_000L).toInt().coerceAtMost(sampleRate / 2)
+                    val silenceFrames = ((-errorUs) * sr / 1_000_000L).toInt().coerceAtMost(sr / 2)
                     if (silenceFrames > 0) {
-                        writeFrames(track, ShortArray(silenceFrames * channels))
+                        writeSilenceFrames(track, silenceFrames)
                     }
-                    writeAdjustedFrames(track, pcmShorts, correctionFrames = 0)
+                    writeAdjustedFrames(track, pcmScratch, 0, availableSamples, correctionFrames = 0)
                 }
             }
             abs(errorUs) <= DEADBAND_US -> {
-                writeAdjustedFrames(track, pcmShorts, correctionFrames = 0)
+                writeAdjustedFrames(track, pcmScratch, 0, availableSamples, correctionFrames = 0)
             }
             else -> {
-                // Soft correction: discrete frame drop/duplicate capped at ±0.5% of chunk
                 val maxStep = floor(availableFrames * MAX_SPEED_DEVIATION).toInt().coerceAtLeast(1)
-                val baseStep = maxOf(1, (21.0 * sampleRate / 1_000_000.0).roundToInt())
-                val desiredFrames = (abs(errorUs) * sampleRate / 1_000_000L).toInt().coerceAtLeast(baseStep)
+                val baseStep = maxOf(1, (21.0 * sr / 1_000_000.0).roundToInt())
+                val desiredFrames = (abs(errorUs) * sr / 1_000_000L).toInt().coerceAtLeast(baseStep)
                 val step = if (abs(errorUs) > 1_000L) {
                     minOf(maxStep, maxOf(baseStep, desiredFrames / 4))
                 } else {
                     minOf(maxStep, baseStep)
                 }
-                // Negative correction = drop frames (catch up), positive = duplicate frames (slow down)
                 val signedCorrection = if (errorUs > 0L) -step else step
-                writeAdjustedFrames(track, pcmShorts, correctionFrames = signedCorrection)
+                writeAdjustedFrames(track, pcmScratch, 0, availableSamples, correctionFrames = signedCorrection)
             }
         }
         lastSubmittedEndServerUs = chunk.timestampUs + chunkDurationUs
     }
 
-    private fun startTrackAndWrite(track: AudioTrack, samples: ShortArray, startServerTsUs: Long) {
+    private fun startTrackAndWrite(
+        track: AudioTrack,
+        samples: ShortArray,
+        sampleOffset: Int,
+        sampleCount: Int,
+        startServerTsUs: Long,
+    ) {
         track.play()
         reportRoutedDeviceIfChanged(track)
         streamStartedOnHardware = true
-        writeAdjustedFrames(track, samples, correctionFrames = 0)
-        lastSubmittedEndServerUs = startServerTsUs + (samples.size / channels) * 1_000_000L / sampleRate
+        writeAdjustedFrames(track, samples, sampleOffset, sampleCount, correctionFrames = 0)
+        lastSubmittedEndServerUs = startServerTsUs + (sampleCount / channels) * 1_000_000L / sampleRate
     }
 
     private fun reportRoutedDeviceIfChanged(track: AudioTrack) {
@@ -389,132 +425,225 @@ class SyncAudioPlayer(
     }
 
     private fun estimateNextWritePlayTimeUs(track: AudioTrack, nowUs: Long): Long {
-        if (track.getTimestamp(audioTimestamp) && audioTimestamp.nanoTime > 0L) {
-            lastValidTsNano = audioTimestamp.nanoTime
-            lastValidTsFrame = audioTimestamp.framePosition
+        // Throttle HAL/Binder getTimestamp IPC to once every ~100 ms
+        if (lastValidTsNano == 0L || nowUs - lastTsQueryUs >= TIMESTAMP_QUERY_INTERVAL_US) {
+            lastTsQueryUs = nowUs
+            if (track.getTimestamp(audioTimestamp) && audioTimestamp.nanoTime > 0L) {
+                lastValidTsNano = audioTimestamp.nanoTime
+                lastValidTsFrame = audioTimestamp.framePosition
+            }
         }
         if (lastValidTsNano > 0L) {
             val bufferedFrames = framesWritten - lastValidTsFrame
             val tsUs = lastValidTsNano / 1_000L
             return tsUs + (bufferedFrames * 1_000_000L / sampleRate)
         }
-        // Fallback when HAL does not report AudioTimestamp
         val headFrames = track.playbackHeadPosition.toLong() and 0xFFFFFFFFL
         val bufferedFrames = (framesWritten - headFrames).coerceAtLeast(0L)
         return nowUs + (bufferedFrames * 1_000_000L / sampleRate)
     }
 
-    private fun writeAdjustedFrames(track: AudioTrack, samples: ShortArray, correctionFrames: Int) {
-        val frameCount = samples.size / channels
+    private fun writeAdjustedFrames(
+        track: AudioTrack,
+        samples: ShortArray,
+        sampleOffset: Int,
+        sampleCount: Int,
+        correctionFrames: Int,
+    ) {
+        val ch = channels
+        val frameCount = sampleCount / ch
         if (frameCount <= 0) return
 
-        val adjusted: ShortArray = when {
-            correctionFrames == 0 -> samples
+        val outBuf: ShortArray
+        val outOffset: Int
+        val outCount: Int
+
+        when {
+            correctionFrames == 0 -> {
+                outBuf = samples
+                outOffset = sampleOffset
+                outCount = sampleCount
+            }
             correctionFrames < 0 -> {
                 val drop = (-correctionFrames).coerceAtMost(frameCount - 1)
-                if (drop <= 0) samples else dropFramesFromMiddle(samples, frameCount, drop)
+                if (drop <= 0) {
+                    outBuf = samples
+                    outOffset = sampleOffset
+                    outCount = sampleCount
+                } else {
+                    outCount = dropFramesIntoAdjustedScratch(samples, sampleOffset, frameCount, drop, ch)
+                    outBuf = adjustedScratch
+                    outOffset = 0
+                }
             }
             else -> {
-                duplicateFramesInMiddle(samples, frameCount, correctionFrames)
+                outCount = duplicateFramesIntoAdjustedScratch(samples, sampleOffset, frameCount, correctionFrames, ch)
+                outBuf = adjustedScratch
+                outOffset = 0
             }
         }
 
-        applyPerceptualGainRamp(adjusted)
-        writeFrames(track, adjusted)
+        applyPerceptualGainRamp(outBuf, outOffset, outCount, ch)
+        writeFrames(track, outBuf, outOffset, outCount)
     }
 
-    private fun dropFramesFromMiddle(samples: ShortArray, frameCount: Int, dropCount: Int): ShortArray {
+    private fun dropFramesIntoAdjustedScratch(
+        samples: ShortArray,
+        sampleOffset: Int,
+        frameCount: Int,
+        dropCount: Int,
+        ch: Int,
+    ): Int {
         val outFrames = frameCount - dropCount
-        val out = ShortArray(outFrames * channels)
+        val outSamples = outFrames * ch
+        ensureAdjustedCapacity(outSamples)
         val split = outFrames / 2
-        System.arraycopy(samples, 0, out, 0, split * channels)
+        System.arraycopy(samples, sampleOffset, adjustedScratch, 0, split * ch)
         val tailFrames = outFrames - split
-        System.arraycopy(samples, (split + dropCount) * channels, out, split * channels, tailFrames * channels)
-        return out
+        System.arraycopy(
+            samples,
+            sampleOffset + (split + dropCount) * ch,
+            adjustedScratch,
+            split * ch,
+            tailFrames * ch,
+        )
+        return outSamples
     }
 
-    private fun duplicateFramesInMiddle(samples: ShortArray, frameCount: Int, dupCount: Int): ShortArray {
+    private fun duplicateFramesIntoAdjustedScratch(
+        samples: ShortArray,
+        sampleOffset: Int,
+        frameCount: Int,
+        dupCount: Int,
+        ch: Int,
+    ): Int {
         val outFrames = frameCount + dupCount
-        val out = ShortArray(outFrames * channels)
+        val outSamples = outFrames * ch
+        ensureAdjustedCapacity(outSamples)
         val split = frameCount / 2
-        System.arraycopy(samples, 0, out, 0, split * channels)
-        val refIndex = (split - 1).coerceAtLeast(0) * channels
+        System.arraycopy(samples, sampleOffset, adjustedScratch, 0, split * ch)
+        val refIndex = sampleOffset + (split - 1).coerceAtLeast(0) * ch
         for (i in 0 until dupCount) {
-            for (c in 0 until channels) {
-                out[(split + i) * channels + c] = samples[refIndex + c]
+            val dst = (split + i) * ch
+            for (c in 0 until ch) {
+                adjustedScratch[dst + c] = samples[refIndex + c]
             }
         }
         val tailFrames = frameCount - split
-        System.arraycopy(samples, split * channels, out, (split + dupCount) * channels, tailFrames * channels)
-        return out
+        System.arraycopy(
+            samples,
+            sampleOffset + split * ch,
+            adjustedScratch,
+            (split + dupCount) * ch,
+            tailFrames * ch,
+        )
+        return outSamples
     }
 
-    private fun applyPerceptualGainRamp(samples: ShortArray) {
-        val targetGain = if (muted || outputHeld) {
-            0.0f
-        } else {
-            (volume / 100.0).pow(1.5).toFloat().coerceIn(0f, 1f)
-        }
-
+    private fun applyPerceptualGainRamp(samples: ShortArray, sampleOffset: Int, sampleCount: Int, ch: Int) {
+        val target = targetGain
         var g = currentGain
-        if (abs(g - targetGain) < 1e-4f && abs(targetGain - 1.0f) < 1e-4f) {
+
+        // Fast path: unity gain (common case on TVs controlled by AVR/TV remote)
+        if (abs(g - target) < 1e-4f && abs(target - 1.0f) < 1e-4f) {
             currentGain = 1.0f
             return
         }
+        // Fast path: steady mute/hold -> zero fill without per-sample multiplication
+        if (abs(g - target) < 1e-4f && target == 0.0f) {
+            currentGain = 0.0f
+            Arrays.fill(samples, sampleOffset, sampleOffset + sampleCount, 0.toShort())
+            return
+        }
+
         val step = 1.0f / GAIN_RAMP_FRAMES
-        val frameCount = samples.size / channels
+        val frameCount = sampleCount / ch
         for (f in 0 until frameCount) {
-            if (g < targetGain) {
-                g = minOf(targetGain, g + step)
-            } else if (g > targetGain) {
-                g = maxOf(targetGain, g - step)
+            if (g < target) {
+                g = minOf(target, g + step)
+            } else if (g > target) {
+                g = maxOf(target, g - step)
             }
-            val base = f * channels
-            for (c in 0 until channels) {
-                val scaled = (samples[base + c] * g).roundToInt().coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
+            val base = sampleOffset + f * ch
+            for (c in 0 until ch) {
+                val scaled = (samples[base + c] * g).roundToInt()
+                    .coerceIn(Short.MIN_VALUE.toInt(), Short.MAX_VALUE.toInt())
                 samples[base + c] = scaled.toShort()
             }
         }
         currentGain = g
     }
 
-    private fun writeFrames(track: AudioTrack, samples: ShortArray) {
-        var offset = 0
-        while (offset < samples.size && running && streamActive) {
-            val written = track.write(samples, offset, samples.size - offset, AudioTrack.WRITE_BLOCKING)
+    private fun writeSilenceFrames(track: AudioTrack, totalFrames: Int) {
+        var remainingSamples = totalFrames * channels
+        while (remainingSamples > 0 && running && streamActive) {
+            val slice = minOf(remainingSamples, silenceScratch.size)
+            writeFrames(track, silenceScratch, 0, slice)
+            remainingSamples -= slice
+        }
+    }
+
+    private fun writeFrames(track: AudioTrack, samples: ShortArray, startOffset: Int, count: Int) {
+        var writtenTotal = 0
+        while (writtenTotal < count && running && streamActive) {
+            val written = track.write(
+                samples,
+                startOffset + writtenTotal,
+                count - writtenTotal,
+                AudioTrack.WRITE_BLOCKING,
+            )
             if (written <= 0) {
                 Log.w(TAG, "AudioTrack.write returned $written")
                 break
             }
-            offset += written
+            writtenTotal += written
             framesWritten += (written / channels)
         }
     }
 
-    private fun decodeFlacChunk(chunk: AudioChunk, format: AudioStreamConfig): ByteArray? {
+    private fun decodeLittleEndianIntoScratch(data: ByteArray, byteOffset: Int, sampleCount: Int) {
+        ensurePcmCapacity(sampleCount)
+        var bIdx = byteOffset
+        val dst = pcmScratch
+        for (s in 0 until sampleCount) {
+            val lo = data[bIdx].toInt() and 0xFF
+            val hi = data[bIdx + 1].toInt()
+            dst[s] = ((hi shl 8) or lo).toShort()
+            bIdx += 2
+        }
+    }
+
+    private fun ensurePcmCapacity(requiredSamples: Int) {
+        if (pcmScratch.size >= requiredSamples) return
+        var newCap = pcmScratch.size
+        while (newCap < requiredSamples) newCap = newCap shl 1
+        pcmScratch = ShortArray(newCap)
+    }
+
+    private fun ensureAdjustedCapacity(requiredSamples: Int) {
+        if (adjustedScratch.size >= requiredSamples) return
+        var newCap = adjustedScratch.size
+        while (newCap < requiredSamples) newCap = newCap shl 1
+        adjustedScratch = ShortArray(newCap)
+    }
+
+    private fun ensureFlacDecoder(format: AudioStreamConfig): FlacChunkDecoder? {
         val header = format.codecHeader ?: return null
         val existing = flacDecoder
         val existingSig = flacHeaderSignature
-        val decoder = if (existing != null && existingSig != null && existingSig.contentEquals(header)) {
-            existing
-        } else {
-            existing?.release()
-            try {
-                FlacChunkDecoder(format.sampleRate, format.channels, header).also {
-                    flacDecoder = it
-                    flacHeaderSignature = header.copyOf()
-                }
-            } catch (e: Exception) {
-                Log.e(TAG, "Failed to init FLAC decoder", e)
-                flacDecoder = null
-                flacHeaderSignature = null
-                return null
-            }
+        if (existing != null && existingSig != null && existingSig.contentEquals(header)) {
+            return existing
         }
+        existing?.release()
         return try {
-            decoder.decodeChunk(chunk.data, chunk.timestampUs)
+            FlacChunkDecoder(format.sampleRate, format.channels, header).also {
+                flacDecoder = it
+                flacHeaderSignature = header.copyOf()
+            }
         } catch (e: Exception) {
-            Log.w(TAG, "FLAC chunk decode error: ${e.message}")
+            Log.e(TAG, "Failed to init FLAC decoder", e)
+            flacDecoder = null
+            flacHeaderSignature = null
             null
         }
     }
@@ -550,6 +679,7 @@ class SyncAudioPlayer(
             streamStartedOnHardware = false
             lastValidTsNano = 0L
             lastValidTsFrame = 0L
+            lastTsQueryUs = 0L
             track
         } catch (e: Exception) {
             Log.e(TAG, "Failed to create AudioTrack", e)
@@ -563,6 +693,7 @@ class SyncAudioPlayer(
         streamStartedOnHardware = false
         lastValidTsNano = 0L
         lastValidTsFrame = 0L
+        lastTsQueryUs = 0L
         lastSubmittedEndServerUs = Long.MIN_VALUE
         lastReportedRoutedDeviceId = -1
         if (keepAllocated) {
@@ -592,20 +723,13 @@ class SyncAudioPlayer(
         }
     }
 
-    private fun decodeLittleEndianShorts(data: ByteArray, byteOffset: Int, byteLength: Int): ShortArray {
-        val count = byteLength / 2
-        val out = ShortArray(count)
-        ByteBuffer.wrap(data, byteOffset, byteLength)
-            .order(ByteOrder.LITTLE_ENDIAN)
-            .asShortBuffer()
-            .get(out)
-        return out
-    }
-
     companion object {
         private const val TAG = "SyncAudioPlayer"
         private const val MAX_QUEUED_CHUNKS = 256
+        private const val INITIAL_SCRATCH_SAMPLES = 8192
+        private const val SILENCE_SLICE_SAMPLES = 4096
         private const val STARTUP_PREFILL_US = 80_000L
+        private const val TIMESTAMP_QUERY_INTERVAL_US = 100_000L
         private const val DEADBAND_US = 100L
         private const val HARD_SNAP_THRESHOLD_US = 50_000L
         private const val MAX_SPEED_DEVIATION = 0.005
